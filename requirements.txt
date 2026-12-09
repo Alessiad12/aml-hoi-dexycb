@@ -1,0 +1,16 @@
+torch
+torchvision
+wandb
+numpy
+scipy
+matplotlib
+opencv-python
+pyyaml
+tqdm
+einops
+timm
+yacs
+smplx==0.1.28
+trimesh
+pyrender
+gdown

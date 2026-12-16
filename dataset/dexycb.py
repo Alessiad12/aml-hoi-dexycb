@@ -176,6 +176,8 @@ class DexYCBDataset(Dataset):
         # Inspection mode: return raw full-frame data for Figure 2 visualization
         if self.mode == "inspect":
             depth = cv2.imread(item["depth_path"], cv2.IMREAD_UNCHANGED)
+            if depth is None:
+                depth = np.zeros(rgb.shape[:2], dtype=np.uint16)
             return {
                 "rgb": rgb,
                 "depth": depth,

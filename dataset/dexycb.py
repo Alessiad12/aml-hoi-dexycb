@@ -99,7 +99,7 @@ class DexYCBDataset(Dataset):
                 for label_path in label_files:
                     frame_idx = int(label_path.stem.split("_")[1])
                     color_path = cam_dir / f"color_{frame_idx:06d}.jpg"
-                    depth_path = cam_dir / f"depth_{frame_idx:06d}.png"
+                    depth_path = cam_dir / f"aligned_depth_to_color_{frame_idx:06d}.png"
 
                     if not color_path.exists():
                         continue

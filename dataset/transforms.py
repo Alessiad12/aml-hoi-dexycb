@@ -4,7 +4,7 @@ from torchvision import transforms
 
 def crop_hand_from_joints(image: np.ndarray, joint_2d: np.ndarray, crop_size: int=256, scale: float=1.8,)->tuple[np.ndarray, np.ndarray]:
 
-    #in dexycb invalid frames ( the ones where the hand is not visible) joint_2d is equal to -1
+    #in dexycb invalid frames (the ones where the hand is not visible) joint_2d is equal to -1
     valid=(joint_2d[:, 0]>=0) & (joint_2d[:, 1]>=0) 
     if not np.any(valid):
         raise ValueError("No valid 2D hand joints found in this frame.")
@@ -19,7 +19,7 @@ def crop_hand_from_joints(image: np.ndarray, joint_2d: np.ndarray, crop_size: in
     box_size=max(x_max - x_min, y_max - y_min) * scale
     box_size= max(box_size, 32.0) 
 
-    #left top angle and scale factor to crop_size
+    #set left top angle and scale factor to crop_size
     x1=cx - box_size / 2.0
     y1=cy - box_size /2.0
     s= crop_size / box_size
@@ -39,9 +39,9 @@ def build_image_transforms(is_train: bool) ->transforms.Compose:
     ops: list = [transforms.ToPILImage()]
 
     if is_train: 
-        #train
+        #training (color jitter + random blur)
         ops.extend([transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05), transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))], p=0.3),])
-    #validation and test
+    #validation and testing (normalization + standard dev)
     ops.extend([transforms.ToTensor(),transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225], ), ])
 
     return transforms.Compose(ops)

@@ -23,7 +23,7 @@ def get_scene_splits(dataset_dir: str | Path, seed: int =42) -> dict[str, list[s
         target_object_id = metadata["ycb_ids"][grasp_index]
         scenes_by_object[target_object_id].append(scene_dir.name)
 
-    #assign the first 4 trials and collect 5 trials for validation and testing
+    #assign the first 4 trials and collect the 5-th trial for validation and testing
     train_scenes: list[str]=[]
     fifth_trials: list[tuple[int,str]]=[]
 
@@ -34,7 +34,7 @@ def get_scene_splits(dataset_dir: str | Path, seed: int =42) -> dict[str, list[s
         train_scenes.extend(trials[:4])
         fifth_trials.append((object_id, trials[4]))
 
-    #mix 20  fifth trials and split them in 10 val and 10 test
+    #mix the 20 fifth trials and split them in 10 val and 10 test
     rng=random.Random(seed)
     rng.shuffle(fifth_trials)
 
@@ -42,7 +42,7 @@ def get_scene_splits(dataset_dir: str | Path, seed: int =42) -> dict[str, list[s
     test_scenes=sorted(scene for _, scene in fifth_trials[10:])
     train_scenes=sorted(train_scenes)
 
-    #sanity checks
+    #sanity checks (# of elements and disjoint sets)
     assert len(train_scenes)==80 
     assert len(val_scenes)==10
     assert len(test_scenes)==10

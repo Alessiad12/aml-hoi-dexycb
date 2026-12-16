@@ -88,7 +88,7 @@ class DexYCBDataset(Dataset):
             mano_calib_name = meta["mano_calib"][0]
             mano_calib_path = self.calib_dir / f"mano_{mano_calib_name}" / "mano.yml"
             with open(mano_calib_path, "r", encoding="utf-8") as f:
-                mano_betas = np.array(yaml.safe_load(f)["betas"], dtype=np.float32)
+                mano_betas = np.array(yaml.unsafe_load(f)["betas"], dtype=np.float32)
 
             for serial in CAMERA_SERIALS:
                 cam_dir = scene_dir / serial

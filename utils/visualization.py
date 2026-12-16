@@ -13,7 +13,7 @@ def load_camera_intrinsics(calibration_dir: str | Path, serial: str)-> np.ndarra
         raise FileNotFoundError(f"Intrinsics file not found: {intrinsics_path}")
 
     with open(intrinsics_path, "r", encoding="utf-8") as f:
-        data=yaml.safe_load(f)
+        data = yaml.unsafe_load(f)
 
     c=data["color"]
     K=np.array([[c["fx"], 0.0, c["ppx"]], [0.0, c["fy"], c["ppy"]], [0.0, 0.0, 1.0]], dtype=np.float32)

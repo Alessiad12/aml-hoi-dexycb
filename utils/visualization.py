@@ -34,9 +34,16 @@ def plot_inspection_sample(rgb: np.ndarray, depth: np.ndarray, joint_2d: np.ndar
     axes[0].axis("off")
 
     #depth map with colorbar
-    im= axes[1].imshow(depth, cmap="viridis")
-    axes[1].set_title("Depth")
-    plt.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04)
+    valid_depth = depth[depth>0]
+    if valid_depth.size > 0:
+        vmin = float(np.percentile(valid_depth, 2))
+        vmax = float(np.percentile(valid_depth, 98))
+    else:
+        vmin, vmax = None, None
+    im=axes[1].imshow(depth, cmap="viridis", vmin=vmin, vmax=vmax)
+    axes[1].set_title("Depth (mm)")
+    axes[1].axis("off")
+    plt.colorbarim(im, ax=axes[1], fraction=0.046, pad=0.04)
 
     #rgb + overlay
     axes[2].imshow(rgb)

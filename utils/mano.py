@@ -51,18 +51,20 @@ class ManoHelper:
         self.mano_dir = Path(mano_dir)
         self.device = torch.device(device)
         self.layers: dict[str, smplx.MANO] = {}
+        self.hand_components: dict[str, torch.Tensor] = {}
 
         for side, fname in (("right", "MANO_RIGHT.pkl"), ("left", "MANO_LEFT.pkl")):
             pkl_path = self.mano_dir / fname
             if not pkl_path.exists():
                 raise FileNotFoundError(f"MANO file not found: {pkl_path}")
             npz_path = _ensure_clean_npz(pkl_path)
+            comps = np.load(npz_path)["hands_components"].astype(np.float32)
+            self.hand_components[side] = torch.from_numpy(comps).to(self.device)
             # DexYCB convention: use_pca=True, 45 PCA comps, flat_hand_mean=False
             self.layers[side] = smplx.MANO(
                 model_path=str(npz_path),
                 is_rhand=(side == "right"),
-                use_pca=True,
-                num_pca_comps=45,
+                use_pca=False,
                 flat_hand_mean=False,
                 ext="npz",
             ).to(self.device)
@@ -88,9 +90,10 @@ class ManoHelper:
         trans_t = torch.as_tensor(mano_trans, dtype=torch.float32, device=self.device).reshape(1, 3)
         betas_t = torch.as_tensor(mano_betas, dtype=torch.float32, device=self.device).reshape(1, 10)
 
+        hand_pose_aa = torch.matmul(pose_t[:, 3:48], self.hand_components[side])
         out = layer(
             global_orient=pose_t[:, :3],
-            hand_pose=pose_t[:, 3:48],
+            hand_pose=hand_pose_aa,
             betas=betas_t,
             transl=trans_t,
         )

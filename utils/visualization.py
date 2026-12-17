@@ -43,7 +43,7 @@ def plot_inspection_sample(rgb: np.ndarray, depth: np.ndarray, joint_2d: np.ndar
     im=axes[1].imshow(depth, cmap="viridis", vmin=vmin, vmax=vmax)
     axes[1].set_title("Depth (mm)")
     axes[1].axis("off")
-    plt.colorbarim(im, ax=axes[1], fraction=0.046, pad=0.04)
+    plt.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04)
 
     #rgb + overlay
     axes[2].imshow(rgb)

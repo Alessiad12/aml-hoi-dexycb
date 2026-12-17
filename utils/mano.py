@@ -58,6 +58,7 @@ class ManoHelper:
                 use_pca=True,
                 num_pca_comps=45,
                 flat_hand_mean=False,
+                ext="npz",
             ).to(self.device)
 
         # Fingertip vertex indices matching manopth / DexYCB

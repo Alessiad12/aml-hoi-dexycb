@@ -112,7 +112,8 @@ class DexYCBDataset(Dataset):
                         pose_y = lbl["pose_y"]          # (num_objs, 3, 4)
 
                     # Valid hand visibility & valid MANO pose
-                    if np.any(joint_2d < 0) or np.allclose(pose_m, 0):
+                    in_bounds=((joint_2d[:, 0] >=0) & (joint_2d[:, 0]<640) & (joint_2d[:, 1]>=0) & (joint_2d[:, 1] < 480))
+                    if not np.any(in_bounds) or np.allclose(pose_m, 0):
                         continue
 
                     # Valid active object pose
@@ -208,13 +209,14 @@ class DexYCBDataset(Dataset):
             "joint_2d": torch.from_numpy(cropped_joint_2d),        # (21, 2) in crop coords
             "joint_3d": torch.from_numpy(joint_3d),                # (21, 3) camera coords (m)
             "joint_3d_rel": torch.from_numpy(joint_3d_rel),        # (21, 3) root-relative (m)
-            "mano_pose": torch.from_numpy(pose_m[:48]),            # (48,) axis-angle
+            "mano_pose": torch.from_numpy(pose_m[:48]),            # (48,) 3 global orient + 45 PCA pose
             "mano_trans": torch.from_numpy(pose_m[48:51]),         # (3,) global translation (m)
             "mano_betas": torch.from_numpy(item["mano_betas"]),    # (10,) shape params
             "obj_R": torch.from_numpy(obj_R),                      # (3, 3) rotation matrix
             "obj_t": torch.from_numpy(obj_t),                      # (3,) translation (m)
             "obj_class": torch.tensor(obj_class_idx, dtype=torch.long),
             "ycb_id": torch.tensor(item["active_ycb_id"], dtype=torch.long),
+            "mano_side": item["mano_side"],
             "K": torch.from_numpy(K),                              # (3, 3)
             "color_path": item["color_path"],
         }

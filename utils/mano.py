@@ -20,7 +20,14 @@ class _ChumpyUnpickler(pickle.Unpickler):
 
 def _unwrap_to_numpy(obj):
     if isinstance(obj, _Chumpy):
-        return np.asarray(obj.__dict__.get("x", obj.__dict__.get("r")))
+        d = obj.__dict__.copy()
+        if "a" in d and "idxs" in d and "preferred_shape" in d:
+            arr = np.asarray(_unwrap_to_numpy(d["a"]))
+            return arr.ravel()[d["idxs"]].reshape(d["preferred_shape"])
+        if "x" in d and d["x"] is not None:
+            return np.asarray(d["x"])
+        if "r" in d and d["r"] is not None:
+            return np.asarray(d["r"])
     if scipy.sparse.issparse(obj):
         return obj.toarray()
     if isinstance(obj, dict):
@@ -30,11 +37,10 @@ def _unwrap_to_numpy(obj):
 
 def _ensure_clean_npz(pkl_path: Path) -> Path:
     npz_path = Path("/tmp") / pkl_path.with_suffix(".npz").name
-    if not npz_path.exists():
-        with open(pkl_path, "rb") as f:
+    with open(pkl_path, "rb") as f:
             raw = _ChumpyUnpickler(f, encoding="latin1").load()
-        clean = _unwrap_to_numpy(raw)
-        np.savez(npz_path, **clean)
+    clean = _unwrap_to_numpy(raw)
+    np.savez(npz_path, **clean)
     return npz_path
 
 

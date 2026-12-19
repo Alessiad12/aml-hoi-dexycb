@@ -6,19 +6,22 @@ This class works as a data loader that prepares DexYCB data for a neural network
 4. Packages targets: returns a dictionary of PyTorch tensors ready for the model (cropped image, 2D/3D hand joints, MANO parameters, 6D pose and class of the active object, and the intrinsic matrix K).
 '''
 
+from scipy.spatial import cKDTree
+import trimesh
+from tqdm import tqdm
+import yaml
 from pathlib import Path
 import pickle
 import cv2
 import numpy as np
 import torch
 from torch.utils.data import Dataset
-import yaml
 
 from dataset.splits import get_scene_splits
 from dataset.transforms import build_image_transforms, crop_hand_from_joints
-from utils.config import CAMERA_SERIALS, SUBJECT_ID
+from utils.config import CAMERA_SERIALS, CONTACT_THRESH_M, SUBJECT_ID, YCB_CLASSES
+from utils.mano import ManoHelper
 from utils.visualization import load_camera_intrinsics
-
 
 class DexYCBDataset(Dataset):
     """
@@ -37,7 +40,9 @@ class DexYCBDataset(Dataset):
         mode: str = "hoi",
         crop_size: int = 256,
         crop_scale: float = 1.8,
-        contact_dist_thresh: float = 0.25,  # max hand-to-object-center distance (m) for active contact
+        contact_dist_thresh: float | None=None,
+        mano_dir: str | Path | None = None,
+        models_dir: str | Path | None = None,
         seed: int = 42,
         use_cache: bool = True,
     ):
@@ -47,11 +52,16 @@ class DexYCBDataset(Dataset):
         self.data_dir = Path(data_dir)
         self.subject_dir = self.data_dir / SUBJECT_ID
         self.calib_dir = self.data_dir / "calibration"
+        self.models_dir= Path(models_dir) if models_dir is not None else self.data_dir / "models"
+        self.mano_dir= Path(mano_dir) if mano_dir is not None else None
+        self.use_mesh=self.mano_dir is not None and self.models_dir.exists()
         self.split = split
         self.mode = mode
         self.crop_size = crop_size
         self.crop_scale = crop_scale
-        self.contact_dist_thresh = contact_dist_thresh
+        self.contact_dist_thresh = (contact_dist_thresh if contact_dist_thresh is not None else (CONTACT_THRESH_M if self.use_mesh else 0.25))
+        self._obj_trees: dict[int, cKDTree] = {}
+
 
         self.transforms = build_image_transforms(is_train=(split == "train"))
 
@@ -64,17 +74,47 @@ class DexYCBDataset(Dataset):
         # Load from dirve or build valid frame index
         self.samples = self._load_or_build_index(seed=seed, use_cache=use_cache)
 
+    def _get_object_tree(self, ycb_id: int) -> cKDTree:
+        if ycb_id in self._obj_trees:
+            return self._obj_trees[ycb_id]
+        obj_dir = self.models_dir / YCB_CLASSES[ycb_id]
+        points_path = obj_dir / "points.xyz"
+        obj_path = obj_dir / "textured_simple.obj"
+        if points_path.exists():
+            pts = np.loadtxt(points_path, dtype=np.float32)
+        elif obj_path.exists():
+            mesh = trimesh.load(obj_path, force="mesh")
+            pts, _ = trimesh.sample.sample_surface(mesh, 4096)
+            pts = pts.astype(np.float32)
+        else:
+            raise FileNotFoundError(f"No 3D YCB model found for id {ycb_id} in {obj_dir}")
+        self._obj_trees[ycb_id] = cKDTree(pts)
+        return self._obj_trees[ycb_id]
+
+    def _min_mesh_dist(self, hand_verts: np.ndarray, obj_pose: np.ndarray, ycb_id: int) -> float:
+        R = obj_pose[:, :3]
+        t = obj_pose[:, 3]
+        verts_in_obj = (hand_verts - t[None, :]) @ R
+        dists, _ = self._get_object_tree(ycb_id).query(verts_in_obj, k=1)
+        return float(dists.min())
+
     def _load_or_build_index(self, seed: int, use_cache: bool) -> list[dict]:
-        cache_path = self.data_dir / f"cache_{self.split}_s{seed}_d{self.contact_dist_thresh:.2f}.pkl"
+        tag = f"mesh_d{self.contact_dist_thresh:.4f}" if self.use_mesh else f"center_d{self.contact_dist_thresh:.2f}"
+        cache_path = self.data_dir / f"cache_{self.split}_s{seed}_{tag}.pkl"
         if use_cache and cache_path.exists():
             with open(cache_path, "rb") as f:
                 return pickle.load(f)
+
+        mano_helper = None
+        if self.use_mesh:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            mano_helper = ManoHelper(self.mano_dir, device=device)
 
         splits = get_scene_splits(self.data_dir, seed=seed)
         scene_names = splits[self.split]
         samples: list[dict] = []
 
-        for scene_name in scene_names:
+        for scene_name in tqdm(scene_names, desc=f"Indexing {self.split}"):
             scene_dir = self.subject_dir / scene_name
             with open(scene_dir / "meta.yml", "r", encoding="utf-8") as f:
                 meta = yaml.safe_load(f)
@@ -122,10 +162,36 @@ class DexYCBDataset(Dataset):
                         continue
 
                     # Proximity check between hand joints and active object center (active contact filter)
-                    obj_center = active_obj_pose[:, 3]
-                    min_joint_dist = float(np.linalg.norm(joint_3d - obj_center[None, :], axis=1).min())
-                    if min_joint_dist > self.contact_dist_thresh:
-                        continue
+                    # Active object filter: exact 3D mesh-to-mesh (<= 5 mm) or center-distance fallback
+                    if self.use_mesh:
+                        best_idx, best_dist = None, float("inf")
+                        hand_verts = None
+                        for obj_i, ycb_id in enumerate(ycb_ids):
+                            pose = pose_y[obj_i]
+                            if np.allclose(pose, 0) or pose[2, 3] <= 0:
+                                continue
+                            if float(np.linalg.norm(joint_3d - pose[:, 3][None, :], axis=1).min()) > 0.30:
+                                continue
+                            if hand_verts is None:
+                                hand_verts, _ = mano_helper.get_hand_vertices_and_joints(
+                                    pose_m[:48], pose_m[48:51], mano_betas, side=mano_side
+                                )
+                            dist = self._min_mesh_dist(hand_verts, pose, ycb_id)
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_idx = obj_i
+
+                        if best_idx is None or best_dist > self.contact_dist_thresh:
+                            continue
+                        frame_grasp_ind = best_idx
+                        frame_active_ycb_id = int(ycb_ids[best_idx])
+                    else:
+                        obj_center = active_obj_pose[:, 3]
+                        min_joint_dist = float(np.linalg.norm(joint_3d - obj_center[None, :], axis=1).min())
+                        if min_joint_dist > self.contact_dist_thresh:
+                            continue
+                        frame_grasp_ind = grasp_ind
+                        frame_active_ycb_id = active_ycb_id
 
                     samples.append(
                         {
@@ -136,8 +202,8 @@ class DexYCBDataset(Dataset):
                             "depth_path": str(depth_path),
                             "label_path": str(label_path),
                             "ycb_ids": ycb_ids,
-                            "grasp_ind": grasp_ind,
-                            "active_ycb_id": active_ycb_id,
+                            "grasp_ind": frame_grasp_ind,
+                            "active_ycb_id": frame_active_ycb_id,
                             "mano_side": mano_side,
                             "mano_betas": mano_betas,
                         }

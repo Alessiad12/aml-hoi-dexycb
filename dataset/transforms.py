@@ -2,7 +2,13 @@ import cv2
 import numpy as np
 from torchvision import transforms
 
-def crop_hand_from_joints(image: np.ndarray, joint_2d: np.ndarray, crop_size: int=256, scale: float=1.8,)->tuple[np.ndarray, np.ndarray]:
+def crop_hand_from_joints(
+    image: np.ndarray,
+    joint_2d: np.ndarray,
+    crop_size: int = 256,
+    scale: float = 1.8,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Return the hand crop, transformed joints and original image geometry."""
 
     #in dexycb invalid frames (the ones where the hand is not visible) joint_2d is equal to -1
     h, w = image.shape[:2]
@@ -34,7 +40,14 @@ def crop_hand_from_joints(image: np.ndarray, joint_2d: np.ndarray, crop_size: in
     cropped_joints[:, 0] = (cropped_joints[:, 0] - x1) * s
     cropped_joints[:, 1] = (cropped_joints[:, 1] - y1) * s
 
-    return cropped_image, cropped_joints
+    # Keep the exact original-to-crop transform used by OpenCV.
+    crop_info = {
+        "box_center": np.array([cx, cy], dtype=np.float32),
+        "box_size": np.float32(box_size),
+        "img_size": np.array([w, h], dtype=np.float32),
+        "crop_transform": M,
+    }
+    return cropped_image, cropped_joints, crop_info
 
 def build_image_transforms(is_train: bool) ->transforms.Compose:
     ops: list = [transforms.ToPILImage()]

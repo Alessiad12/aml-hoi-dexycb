@@ -1,4 +1,4 @@
-"""Evaluate pretrained HaMeR on the DexYCB subject-01 validation split."""
+"""Evaluate pretrained HaMeR on DexYCB subject-01 validation or test splits."""
 
 import argparse
 import json
@@ -79,15 +79,30 @@ def batch_scores(pred, batch, mano, thresholds):
 
 
 @torch.inference_mode()
-def evaluate(model, data_dir, mano_dir, *, batch_size=8, num_workers=2,
+def evaluate(model, data_dir, mano_dir, *, split="val", models_dir=None,
+             require_mesh_filter=True, batch_size=8, num_workers=2,
              auc_min_mm=0.0, auc_max_mm=50.0, auc_steps=51, output=None):
-    """Run validation with an existing wrapper, including the final partial batch."""
+    """Run evaluation on val or test with an existing wrapper, including the final partial batch."""
+    if split not in ("val", "test"):
+        raise ValueError(f"Expected split 'val' or 'test', got {split!r}.")
     if not (0 <= auc_min_mm < auc_max_mm and auc_steps >= 2):
         raise ValueError("Invalid AUC threshold grid.")
     device = next(model.parameters()).device
-    dataset = DexYCBDataset(data_dir=data_dir, split="val", mode="hoi", crop_size=256)
+    dataset = DexYCBDataset(
+        data_dir=data_dir,
+        split=split,
+        mode="hoi",
+        crop_size=256,
+        mano_dir=mano_dir,
+        models_dir=models_dir,
+    )
+    if require_mesh_filter and not dataset.use_mesh:
+        raise RuntimeError(
+            "Exact 3D mesh contact filter is not active. Pass mano_dir and ensure "
+            f"'{dataset.models_dir}' exists (or copy the mesh cache and create that folder)."
+        )
     if len(dataset) == 0:
-        raise ValueError("Validation split is empty. Check data_dir.")
+        raise ValueError(f"{split!r} split is empty. Check data_dir.")
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,
                         num_workers=num_workers, drop_last=False,
                         pin_memory=device.type == "cuda")
@@ -97,7 +112,7 @@ def evaluate(model, data_dir, mano_dir, *, batch_size=8, num_workers=2,
     totals = {}
     count = 0
 
-    for batch in tqdm(loader, desc="DexYCB validation"):
+    for batch in tqdm(loader, desc=f"DexYCB {split}"):
         images = batch["image"].to(device, non_blocking=True)
         pred = model({"image": images, "mano_side": batch["mano_side"]})
         scores = batch_scores(pred, batch, mano, thresholds)
@@ -108,8 +123,13 @@ def evaluate(model, data_dir, mano_dir, *, batch_size=8, num_workers=2,
     means = {key: (value / count).item() for key, value in totals.items()}
     result = {
         "subject": "20200709-subject-01",
-        "split": "val",
+        "split": split,
         "samples": count,
+        "contact_filter": (
+            f"mesh_3d<={dataset.contact_dist_thresh * 1000:.1f}mm"
+            if dataset.use_mesh
+            else f"center<={dataset.contact_dist_thresh * 1000:.0f}mm"
+        ),
         "crop_source": "DexYCB annotated 2D joints",
         "camera": "Weak perspective, calibrated principal point, mean focal depth",
         "auc_thresholds_mm": {"min": auc_min_mm, "max": auc_max_mm, "count": auc_steps},
@@ -130,14 +150,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data_dir", default="data/dex-ycb")
     parser.add_argument("--mano_dir", required=True)
+    parser.add_argument("--models_dir", default=None)
+    parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--checkpoint", required=True, help="Pretrained HaMeR .ckpt")
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--auc_min_mm", type=float, default=0.0)
     parser.add_argument("--auc_max_mm", type=float, default=50.0)
     parser.add_argument("--auc_steps", type=int, default=51)
-    parser.add_argument("--output", default="results/hamer_val.json")
+    parser.add_argument("--allow_center_filter", action="store_true")
+    parser.add_argument("--output", default=None)
     args = vars(parser.parse_args())
+    args["require_mesh_filter"] = not args.pop("allow_center_filter")
+    if args["output"] is None:
+        args["output"] = f"results/hamer_pretrained_{args['split']}.json"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = HaMeRWrapper(args.pop("checkpoint")).to(device)
     evaluate(model, **args)

@@ -52,16 +52,23 @@ class DexYCBDataset(Dataset):
         self.data_dir = Path(data_dir)
         self.subject_dir = self.data_dir / SUBJECT_ID
         self.calib_dir = self.data_dir / "calibration"
-        self.models_dir= Path(models_dir) if models_dir is not None else self.data_dir / "models"
-        self.mano_dir= Path(mano_dir) if mano_dir is not None else None
-        self.use_mesh=self.mano_dir is not None and self.models_dir.exists()
+        self.models_dir = Path(models_dir) if models_dir is not None else self.data_dir / "models"
+        self.mano_dir = Path(mano_dir) if mano_dir is not None else None
+        mesh_thresh = contact_dist_thresh if contact_dist_thresh is not None else CONTACT_THRESH_M
+        mesh_cache = self.data_dir / f"cache_{split}_s{seed}_mesh_d{mesh_thresh:.4f}.pkl"
+        self.use_mesh = (use_cache and mesh_cache.exists()) or (
+            self.mano_dir is not None and self.models_dir.exists()
+        )
         self.split = split
         self.mode = mode
         self.crop_size = crop_size
         self.crop_scale = crop_scale
-        self.contact_dist_thresh = (contact_dist_thresh if contact_dist_thresh is not None else (CONTACT_THRESH_M if self.use_mesh else 0.25))
+        self.contact_dist_thresh = (
+            mesh_thresh
+            if self.use_mesh
+            else (contact_dist_thresh if contact_dist_thresh is not None else 0.25)
+        )
         self._obj_trees: dict[int, cKDTree] = {}
-
 
         self.transforms = build_image_transforms(is_train=(split == "train"))
 

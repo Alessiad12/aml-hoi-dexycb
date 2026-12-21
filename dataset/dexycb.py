@@ -258,7 +258,7 @@ class DexYCBDataset(Dataset):
             }
 
         # HOI training/evaluation mode: hand-centered crop + augmentations
-        cropped_rgb, cropped_joint_2d = crop_hand_from_joints(
+        cropped_rgb, cropped_joint_2d, crop_info = crop_hand_from_joints(
             rgb, joint_2d, crop_size=self.crop_size, scale=self.crop_scale
         )
         image_tensor = self.transforms(cropped_rgb)
@@ -284,5 +284,9 @@ class DexYCBDataset(Dataset):
             "ycb_id": torch.tensor(item["active_ycb_id"], dtype=torch.long),
             "mano_side": item["mano_side"],
             "K": torch.from_numpy(K),                              # (3, 3)
+            "box_center": torch.from_numpy(crop_info["box_center"]),  # (2,) original (x, y)
+            "box_size": torch.tensor(crop_info["box_size"], dtype=torch.float32),  # side in pixels
+            "img_size": torch.from_numpy(crop_info["img_size"]),  # (2,) original (W, H)
+            "crop_transform": torch.from_numpy(crop_info["crop_transform"]),  # (2, 3) original to crop
             "color_path": item["color_path"],
         }

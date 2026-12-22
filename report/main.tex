@@ -1,0 +1,209 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+
+\begin{document}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Final Report - Project #1: Estimating Poses of Hands Interacting with Objects Using Transformers
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\begin{center}
+    {\LARGE \textbf{Project \#1: Estimating Poses of Hands Interacting with Objects Using Transformers}}\\[0.7em]
+    {s358326 Irene Avezzù, \\s357826 Alessia Desideri, \\s355073 Matilde Zoccolillo, \\s361902 Matteo Zylfo}\\[0.5em]
+\end{center}
+
+\textbf{Project Link:} \url{https://github.com/Alessiad12/aml-hoi-dexycb}
+
+\vspace{0.5cm}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% TASK OVERVIEW \& LITERATURE REVIEW 
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Task Overview \& Literature Review}
+
+Hand-Object Interaction (HOI) estimation is a fundamental task in computer vision with applications in robotics, AR/VR, and human-computer interaction. Unlike early approaches that treated hand pose estimation and object tracking independently \cite{pavlakos2024hamer, yang2025multiview}, modern methods aim at joint 3D modeling of hand articulation, object 6D pose, and physical contact \cite{hasson2019learning, hampali2020honnotate, fan2024hold, swamy2023showme, ilic2026egophi, rim2026show3d}.
+
+\begin{itemize}
+    \item \textbf{Task Distinction and Taxonomy:} \textit{HOI Pose Estimation} focuses on predicting sparse 3D joint coordinates for the hand and 6D rigid transformations (3D rotation and 3D translation) for the manipulated object. Conversely, \textit{HOI Reconstruction} recovers dense 3D surface geometry (meshes or implicit surfaces) for both entities, enabling physical plausibility checks such as contact detection and interpenetration avoidance.
+    
+    \item \textbf{Representation Analysis:} Hand geometry is commonly modeled either via sparse kinematic skeletons (e.g., 21 3D keypoints) or via low-dimensional parametric surface models such as MANO \cite{romero2022mano}, which maps pose ($\theta$) and shape ($\beta$) parameters to a triangulated mesh of 778 vertices. Implicit representations (e.g., SDFs) offer flexible topology but incur higher computational cost during inference.
+    
+    \item \textbf{Evaluation Metrics:} Hand joint accuracy is measured via Mean Per-Joint Position Error (\textbf{MPJPE}), Root-Relative Joint error (\textbf{RRJ}), Procrustes-Aligned MPJPE (\textbf{PAJ}), and the Area Under the Curve (\textbf{AUCJ}) computed on Procrustes-aligned errors over the 0--50\,mm error range. Corresponding surface metrics across the 778 MANO vertices are \textbf{MPVPE}, \textbf{RRV}, \textbf{PAV}, and \textbf{AUCV}. Object pose accuracy is evaluated using the Average Distance of Model Points (\textbf{ADD}), while physical realism is quantified via Penetration Depth (\textbf{PD}), computed as the maximum penetration depth per frame between the hand mesh and the object surface.
+    
+    \item \textbf{Loss Function Formulations:} Standard multi-task training combines parameter-level supervision (MSE on MANO parameters, object translation, and unit quaternions) with 3D geometric supervision on regressed joints and mesh vertices, optionally regularized by contact and non-penetration terms.
+\end{itemize}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% MANDATORY PART 1
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Mandatory Part 1: Data Inspection \& Preprocessing}
+\textbf{Dataset \& Splitting Strategy}
+Experiments are conducted on a 10\% subset of the DexYCB dataset \cite{chao2021dexycb}, corresponding to \texttt{20200709-subject-01}, which consists of 100 recording scenes (20 YCB objects \cite{calli2015ycb}, 5 trials per object) captured by 8 synchronized Intel RealSense D415 RGB-D cameras at $640\times480$ resolution. Rather than splitting at the frame level---which would leak nearly identical consecutive frames and synchronized multi-view images across splits---we partition the dataset strictly at the \textbf{scene level} into 80 Training, 10 Validation, and 10 Test scenes. Furthermore, because the official pre-trained HaMeR model \cite{pavlakos2024hamer} was trained on DexYCB's \texttt{s0\_train} split (which includes the first four trials of each object for \texttt{subject-01}), we assign the first 4 chronologically ordered trials of all 20 objects ($20\times4=80$ scenes) to Training, and randomly split the 20 unseen fifth trials (fixed seed \texttt{42}) into 10 Validation and 10 Test scenes. This guarantees zero overlap with HaMeR's pre-training data during validation and testing while ensuring all 20 YCB categories are represented during training.
+
+\textbf{Active Object Filtering \& DataLoader Design}
+We implemented a modular PyTorch dataset class (\texttt{DexYCBDataset}) with index caching (\texttt{.pkl}) and two operating modes: \texttt{inspect} (full $640\times480$ RGB, 16-bit depth in mm, all scene object poses, and camera intrinsics $K$) and \texttt{hoi} (hand-centered crops and model-ready tensors). Since each scene contains multiple YCB objects, we identify the active object strictly as the object in direct physical contact with the hand and discard invalid or non-interactive frames using three criteria:
+\begin{enumerate}[nosep]
+    \item \textbf{Hand visibility \& valid pose:} frames with null MANO parameters or with no 2D hand joint projecting inside the $[0, 640)\times[0, 480)$ image bounds are removed (preventing completely black off-screen crops; this check alone removed 498 off-screen frames across splits).
+    \item \textbf{Valid object pose:} frames where candidate objects have null 6D poses or non-positive depth ($z \le 0$) are excluded.
+    \item \textbf{3D mesh-to-mesh active contact ($\le 5\,\text{mm}$):} following the physical contact definition, we reconstruct the 778-vertex 3D MANO hand mesh in camera coordinates via a custom \texttt{ManoHelper} module (verified at $0.000\,\text{mm}$ mean and max joint error against DexYCB ground-truth 3D joints for both left and right hands). For each candidate object in the scene, hand vertices are transformed into the object's local frame and queried against a \texttt{cKDTree} built over the 3D YCB surface point cloud (\texttt{points.xyz}). Only frames where the minimum hand-to-object surface distance is $\le 5\,\text{mm}$ are retained, labeling the closest touching object as the active target.
+\end{enumerate}
+Compared to a coarse $0.25\,\text{m}$ joint-to-object-center filter (48,736 visible-hand frames), the exact $5\,\text{mm}$ mesh-to-mesh criterion removes 10,955 non-contact reaching frames ($\approx 22.5\%$), yielding \textbf{30,479} training ($80.7\%$), \textbf{3,477} validation ($9.2\%$), and \textbf{3,825} test samples ($10.1\%$)---\textbf{37,781} active HOI frames in total.
+
+\textbf{Hand Cropping \& Data Augmentation}
+Following HaMeR's input protocol, each valid RGB frame is cropped around the 2D ground-truth hand bounding box expanded by a $1.8\times$ scale factor (capturing both the hand and surrounding object context) and resized to $256\times256$ via an affine transformation (\texttt{cv2.warpAffine}), which handles out-of-border padding automatically while consistently remapping the 21 2D keypoints. To mitigate overfitting on the reduced subset and compensate for discarded frames, we apply photometric and occlusion-simulating augmentations exclusively to the training split: \textit{Color Jitter}, \textit{Gaussian Blur} ($p=0.3$), \textit{Random Grayscale} ($p=0.1$), \textit{Random Adjust Sharpness} ($p=0.3$), ImageNet normalization, and tensor-level \textit{Random Erasing} ($p=0.25$, simulating partial hand-object occlusions).
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/part1_inspection.png}
+    \caption{Qualitative inspection of an active-contact DexYCB training sample showing (left) original RGB frame, (center) 16-bit depth map in millimeters with 2nd--98th percentile contrast clipping to suppress specular reflection outliers, and (right) projected 2D MANO hand skeleton and 3D coordinate axes (X: red, Y: green, Z: blue) of all scene objects using camera intrinsics from \texttt{calibration/}.}
+    \label{fig:data_inspection}
+\end{figure}
+
+\textbf{Discussion}
+Inspecting \texttt{meta.yml} and per-frame \texttt{labels\_*.npz} annotations revealed several key geometric conventions that directly guide downstream modeling:
+\begin{itemize}[nosep]
+    \item \textbf{Coordinate systems and MANO parameterization:} 3D hand joints (\texttt{joint\_3d}), global hand translation (\texttt{pose\_m[48:51]}), and 6D object poses (\texttt{pose\_y}) are expressed in camera coordinates (meters), while we additionally provide wrist-centered relative joints (\texttt{joint\_3d\_rel}) for local articulation supervision. Crucially, \texttt{pose\_m[:48]} encodes 3 axis-angle global orientation parameters plus 45 MANO PCA coefficients (\texttt{flat\_hand\_mean=False}), subject shape parameters (\texttt{betas}) reside in \texttt{calibration/mano\_*/mano.yml}, and \texttt{subject-01} contains both right- and left-hand grasps---making \texttt{mano\_side} essential in each batch for accurate MANO mesh reconstruction and HaMeR inference.
+    \item \textbf{Sensor artifacts and visual verification:} Raw 16-bit depth maps exhibit sparse specular outliers up to $\sim65{,}000\,\text{mm}$ on metallic YCB cans; percentile clipping (2nd--98th) restores clear scene depth separation (Figure~\ref{fig:data_inspection}). Projecting 3D object axes via camera intrinsics confirms tight alignment between RGB, depth, and 6D pose annotations.
+    \item \textbf{Augmentation consistency:} Restricting augmentations to photometric transformations and \textit{Random Erasing} (excluding geometric flips or in-plane rotations) improves appearance and occlusion robustness while preserving exact consistency with 3D camera-space hand/object ground-truth poses and intrinsic matrices.
+\end{itemize}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% MANDATORY PART 2
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\section{Mandatory Part 2: HaMeR on DexYCB}
+
+In this phase, we evaluate the hand pose estimation performance of the Transformer-based HaMeR architecture \cite{pavlakos2024hamer} on the DexYCB test split, comparing the off-the-shelf pre-trained weights (\texttt{HaMeR-pretrained}) against a model trained/fine-tuned directly on DexYCB (\texttt{HaMeR}).
+
+\textbf{Evaluation Protocol}
+Both models are evaluated on the held-out DexYCB Subject~01 test split (\textbf{3,825} samples across 10 unseen fifth-trial scenes, $\le 5\,\text{mm}$ mesh contact filter). Each $256\times256$ crop is generated from the 2D ground-truth hand keypoints and ImageNet-normalized. Because HaMeR operates in right-hand MANO convention, left-hand crops are horizontally flipped before inference and the predicted 3D/2D coordinates and horizontal camera translation are reflected back into the original frame. To evaluate camera-space metrics (\texttt{MPJPE}, \texttt{MPVPE}), weak-perspective crop camera predictions are mapped to full-frame 3D camera translations using the original crop geometry and calibrated DexYCB intrinsics $K$. Ground-truth 778-vertex MANO meshes are reconstructed via \texttt{ManoHelper}, and both \texttt{AUCJ} and \texttt{AUCV} are computed over $0\text{--}50\,\text{mm}$ after Procrustes alignment.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \begin{tabular}{lcccccccc}
+        \toprule
+        \textbf{Model} & \textbf{MPVPE} & \textbf{RRV} & \textbf{PAV} & \textbf{AUCV} & \textbf{MPJPE} & \textbf{RRJ} & \textbf{PAJ} & \textbf{AUCJ} \\
+         & [mm] & [mm] & [mm] & (0--50 mm) & [mm] & [mm] & [mm] & (0--50 mm) \\
+        \midrule
+        HaMeR-pretrained & 44.94 & 6.19 & 3.64 & 0.9273 & 45.08 & 6.38 & 3.75 & 0.9251 \\
+        HaMeR & -- & -- & -- & -- & -- & -- & -- & -- \\
+        \bottomrule
+    \end{tabular}
+    \caption{HaMeR hand pose and mesh reconstruction performance comparison on the DexYCB Subject~01 test split (3,825 samples, $\le 5\,\text{mm}$ mesh contact filter).}
+    \label{tab:hamer_comparison}
+\end{table}
+
+\textbf{Discussion}
+\begin{itemize}
+    \item \textbf{Pre-trained HaMeR behavior:} \texttt{HaMeR-pretrained} achieves strong local articulation and surface accuracy (\texttt{PAJ}~$=3.75\,\text{mm}$, \texttt{PAV}~$=3.64\,\text{mm}$, \texttt{RRJ}~$=6.38\,\text{mm}$, \texttt{RRV}~$=6.19\,\text{mm}$, \texttt{AUCJ}~$=0.9251$, \texttt{AUCV}~$=0.9273$), reflecting strong pose priors from large-scale multi-dataset pre-training. In contrast, global camera-space errors are much larger and nearly identical between joints and vertices (\texttt{MPJPE}~$=45.08\,\text{mm}$, \texttt{MPVPE}~$=44.94\,\text{mm}$; and $91.94 / 91.84\,\text{mm}$ on the 3,477 validation samples vs.\ \texttt{PAJ}~$=4.22\,\text{mm}$), showing that monocular depth ambiguity from weak-perspective scale dominates absolute error rather than finger articulation.
+    \item \textit{Compare the quantitative metrics in Table~\ref{tab:hamer_comparison} between the pre-trained and fine-tuned models.}
+    \item \textit{Discuss the respective advantages of each regime (e.g., cross-dataset generalization and zero-shot robustness vs. domain adaptation to DexYCB camera intrinsics, lighting, and object-induced occlusions).}
+\end{itemize}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% MANDATORY PART 3
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\section{Mandatory Part 3: HOI Pose Estimation Model}
+
+\textbf{Model Architecture \& Multi-Task Loss}
+To jointly estimate hand and object poses, we extend the pre-trained HaMeR backbone by keeping its Vision Transformer (ViT) encoder frozen as a spatial feature extractor over hand-centered RGB crops. Spatial feature maps are aggregated via adaptive average pooling and a shared projection layer into a compact latent vector. Three specialized MLP heads operate on this representation:
+\begin{enumerate}
+    \item A first hand head predicting parametric MANO pose parameters ($\theta, \beta$) and global translation \cite{romero2022mano};
+    \item A second hand head directly regressing relative 3D coordinates for the 21 hand joints;
+    \item An object pose head taking the shared latent vector concatenated with an object category embedding to predict 3D translation and normalized unit quaternions for 3D rotation.
+\end{enumerate}
+
+The network is trained end-to-end (with frozen backbone) using a weighted multi-task Mean Squared Error (MSE) objective supervising 3D hand translations, 3D object pose, and relative hand-object translations:
+\begin{equation}
+    \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{mesh}} + \mathcal{L}_{\text{obj}} + \mathcal{L}_{\text{joints}} + \dots
+\end{equation}
+
+\begin{table}[htbp]
+    \centering
+    \scriptsize
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{lcccccccccc}
+        \toprule
+        \textbf{Model} & \textbf{MPVPE} & \textbf{RRV} & \textbf{PAV} & \textbf{AUCV} & \textbf{MPJPE} & \textbf{RRJ} & \textbf{PAJ} & \textbf{AUCJ} & \textbf{ADD} & \textbf{PD} \\
+         & [mm] & [mm] & [mm] & (0--50 mm) & [mm] & [mm] & [mm] & (0--50 mm) & [mm] & [mm] \\
+        \midrule
+        HaMeR-pretrained & 44.94 & 6.19 & 3.64 & 0.9273 & 45.08 & 6.38 & 3.75 & 0.9251 & NA & NA \\
+        Baseline & 72.82 & 64.51 & 8.80 & 0.17 & 57.62 & 21.20 & 11.02 & 0.11 & 96.90 & 2.42 \\
+        Our model & -- & -- & -- & -- & -- & -- & -- & -- & -- & -- \\
+        \bottomrule
+    \end{tabular}
+    \caption{Performance comparison across different models and evaluation metrics on DexYCB.}
+    \label{tab:hoi_results}
+\end{table}
+
+% Placeholder for Figure 4 equivalent (Qualitative 3D overlays)
+% \begin{figure}[htbp]
+%     \centering
+%     \includegraphics[width=0.95\textwidth]{figures/part3_qualitative.png}
+%     \caption{Qualitative comparison between ground-truth annotations and predicted MANO hand and YCB object meshes ($\alpha=0.65$) projected onto RGB frames.}
+%     \label{fig:qualitative_hoi}
+% \end{figure}
+
+\textbf{Discussion}
+\begin{itemize}
+    \item \textit{Analyze the results in Table~\ref{tab:hoi_results} relative to the provided Baseline thresholds, identifying whether errors are dominated by hand pose or object pose estimation.}
+    \item \textit{Compare root-relative/Procrustes-aligned metrics (RRJ/PAJ, RRV/PAV) against global metrics (MPJPE, MPVPE, ADD) to determine which components (local articulation vs. global depth/translation vs. rotation) are predicted accurately and which degrade under occlusion.}
+\end{itemize}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% EXTENSIONS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\section{Extension(s)}
+
+In this section, we present the architectural extension implemented to enhance the baseline HOI framework. 
+% Uncomment and keep only the subsection(s) corresponding to the chosen extension(s):
+
+\subsection{Extension 1: Contact Pose Estimation}
+Following \cite{jung2026learning}, we augment the frozen HOI backbone and pose heads with a lightweight MLP contact head that predicts per-vertex contact probabilities across the 778 MANO hand vertices, trained with Binary Cross-Entropy (BCE) against ground-truth proximity masks (thresholded at 5\,mm).
+
+\begin{table}[htbp]
+    \centering
+    \begin{tabular}{lcccc}
+        \toprule
+        \textbf{Model} & \textbf{Precision} & \textbf{Recall} & \textbf{F1-Score} & \textbf{IoU} \\
+        \midrule
+        ContactNet & -- & -- & -- & -- \\
+        \bottomrule
+    \end{tabular}
+    \caption{Performance evaluation across per-vertex contact classification and segmentation metrics.}
+    \label{tab:contact_results}
+\end{table}
+
+\textbf{Discussion}
+\begin{itemize}
+    \item \textit{Include the architecture diagram, detail the parameters used to compute point-to-surface contact maps, and analyze class imbalance effects on Precision, Recall, F1, and IoU.}
+\end{itemize}
+
+% \subsection{Extension 2: Multi-view Pose Estimation}
+% Following \cite{yang2025multiview}, we extend the monocular pipeline to fuse synchronized multi-view RGB observations and camera extrinsics to resolve depth ambiguity and mutual occlusion.
+
+% \subsection{Extension 3: Knowledge Distillation}
+% Following \cite{jillani2026fasthamer}, we distill feature-level and output-level knowledge from the larger teacher model into a lightweight student network, comparing accuracy, parameter count, and FLOPs.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% BIBLIOGRAPHY
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\clearpage
+\bibliographystyle{plain}
+\bibliography{biblio}
+
+\end{document}

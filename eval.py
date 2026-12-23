@@ -153,6 +153,11 @@ def main():
     parser.add_argument("--models_dir", default=None)
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--checkpoint", required=True, help="Pretrained HaMeR .ckpt")
+    parser.add_argument(
+        "--finetuned_weights",
+        default=None,
+        help="Optional fine-tuned weights .pth saved by train_hamer.py",
+    )
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--auc_min_mm", type=float, default=0.0)
@@ -162,10 +167,18 @@ def main():
     parser.add_argument("--output", default=None)
     args = vars(parser.parse_args())
     args["require_mesh_filter"] = not args.pop("allow_center_filter")
+    finetuned_weights = args.pop("finetuned_weights")
     if args["output"] is None:
-        args["output"] = f"results/hamer_pretrained_{args['split']}.json"
+        tag = "hamer_finetuned" if finetuned_weights else "hamer_pretrained"
+        args["output"] = f"results/{tag}_{args['split']}.json"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = HaMeRWrapper(args.pop("checkpoint")).to(device)
+    if finetuned_weights is not None:
+        ckpt = torch.load(finetuned_weights, map_location=device, weights_only=False)
+        state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+        incompatible = model.load_state_dict(state, strict=False)
+        if incompatible.unexpected_keys:
+            raise RuntimeError(f"Unexpected keys in {finetuned_weights}: {incompatible.unexpected_keys[:5]}")
     evaluate(model, **args)
 
 

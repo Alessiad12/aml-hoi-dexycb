@@ -88,6 +88,9 @@ In this phase, we evaluate the hand pose estimation performance of the Transform
 \textbf{Evaluation Protocol}
 Both models are evaluated on the held-out DexYCB Subject~01 test split (\textbf{3,825} samples across 10 unseen fifth-trial scenes, $\le 5\,\text{mm}$ mesh contact filter). Each $256\times256$ crop is generated from the 2D ground-truth hand keypoints and ImageNet-normalized. Because HaMeR operates in right-hand MANO convention, left-hand crops are horizontally flipped before inference and the predicted 3D/2D coordinates and horizontal camera translation are reflected back into the original frame. To evaluate camera-space metrics (\texttt{MPJPE}, \texttt{MPVPE}), weak-perspective crop camera predictions are mapped to full-frame 3D camera translations using the original crop geometry and calibrated DexYCB intrinsics $K$. Ground-truth 778-vertex MANO meshes are reconstructed via \texttt{ManoHelper}, and both \texttt{AUCJ} and \texttt{AUCV} are computed over $0\text{--}50\,\text{mm}$ after Procrustes alignment.
 
+\textbf{Fine-Tuning Protocol}
+Starting from the official pre-trained HaMeR checkpoint, we freeze the ViT-H visual encoder and fine-tune only the transformer MANO decoder head (\texttt{mano\_head}, $39.50\,\text{M} / 671.96\,\text{M}$ trainable parameters) on the 30,479 DexYCB Subject~01 training samples. Training runs for 3 epochs on a single Tesla~T4 GPU using mixed precision (\texttt{fp16}), effective batch size 32 (micro-batch 16 with 2 accumulation steps), AdamW (weight decay $10^{-4}$), peak learning rate $10^{-5}$ matching HaMeR's pre-training scale, 10\% linear warmup with cosine decay, and gradient-norm clipping ($1.0$). The composite objective combines root-relative 3D joint/vertex $\ell_1$ losses ($w=5.0$), calibrated camera-space 3D joint/vertex Smooth-$\ell_1$ losses ($w=2.0, 1.0$) using DexYCB intrinsics $K$, 2D crop reprojection $\ell_1$ loss ($w=1.0$), and MANO shape regularization ($w=0.01$). The best checkpoint is selected by validation \texttt{MPJPE}, improving from $91.94\,\text{mm}$ (pre-trained) to $27.47\,\text{mm}$ (epoch~1), $30.70\,\text{mm}$ (epoch~2), and $21.99\,\text{mm}$ (epoch~3), while training loss decreases monotonically ($0.0975 \rightarrow 0.0748 \rightarrow 0.0634$).
+
 \begin{table}[htbp]
     \centering
     \small
@@ -96,19 +99,19 @@ Both models are evaluated on the held-out DexYCB Subject~01 test split (\textbf{
         \textbf{Model} & \textbf{MPVPE} & \textbf{RRV} & \textbf{PAV} & \textbf{AUCV} & \textbf{MPJPE} & \textbf{RRJ} & \textbf{PAJ} & \textbf{AUCJ} \\
          & [mm] & [mm] & [mm] & (0--50 mm) & [mm] & [mm] & [mm] & (0--50 mm) \\
         \midrule
-        HaMeR-pretrained & 44.94 & 6.19 & 3.64 & 0.9273 & 45.08 & 6.38 & 3.75 & 0.9251 \\
-        HaMeR & -- & -- & -- & -- & -- & -- & -- & -- \\
+        HaMeR-pretrained & 44.94 & \textbf{6.19} & 3.64 & 0.9273 & 45.08 & \textbf{6.38} & 3.75 & 0.9251 \\
+        HaMeR & \textbf{20.70} & 6.51 & \textbf{3.55} & \textbf{0.9290} & \textbf{20.83} & 6.71 & \textbf{3.69} & \textbf{0.9262} \\
         \bottomrule
     \end{tabular}
-    \caption{HaMeR hand pose and mesh reconstruction performance comparison on the DexYCB Subject~01 test split (3,825 samples, $\le 5\,\text{mm}$ mesh contact filter).}
+    \caption{HaMeR hand pose and mesh reconstruction performance comparison on the DexYCB Subject~01 test split (3,825 samples, $\le 5\,\text{mm}$ mesh contact filter). Best value per metric in bold.}
     \label{tab:hamer_comparison}
 \end{table}
 
 \textbf{Discussion}
 \begin{itemize}
     \item \textbf{Pre-trained HaMeR behavior:} \texttt{HaMeR-pretrained} achieves strong local articulation and surface accuracy (\texttt{PAJ}~$=3.75\,\text{mm}$, \texttt{PAV}~$=3.64\,\text{mm}$, \texttt{RRJ}~$=6.38\,\text{mm}$, \texttt{RRV}~$=6.19\,\text{mm}$, \texttt{AUCJ}~$=0.9251$, \texttt{AUCV}~$=0.9273$), reflecting strong pose priors from large-scale multi-dataset pre-training. In contrast, global camera-space errors are much larger and nearly identical between joints and vertices (\texttt{MPJPE}~$=45.08\,\text{mm}$, \texttt{MPVPE}~$=44.94\,\text{mm}$; and $91.94 / 91.84\,\text{mm}$ on the 3,477 validation samples vs.\ \texttt{PAJ}~$=4.22\,\text{mm}$), showing that monocular depth ambiguity from weak-perspective scale dominates absolute error rather than finger articulation.
-    \item \textit{Compare the quantitative metrics in Table~\ref{tab:hamer_comparison} between the pre-trained and fine-tuned models.}
-    \item \textit{Discuss the respective advantages of each regime (e.g., cross-dataset generalization and zero-shot robustness vs. domain adaptation to DexYCB camera intrinsics, lighting, and object-induced occlusions).}
+    \item \textbf{Quantitative gains from fine-tuning:} Adapting \texttt{mano\_head} on DexYCB cuts camera-space 3D error by more than half on the unseen test split (\texttt{MPJPE}: $45.08 \rightarrow 20.83\,\text{mm}$, $-53.8\%$; \texttt{MPVPE}: $44.94 \rightarrow 20.70\,\text{mm}$, $-53.9\%$) while also improving Procrustes-aligned shape and AUC (\texttt{PAJ}: $3.75 \rightarrow 3.69\,\text{mm}$, \texttt{PAV}: $3.64 \rightarrow 3.55\,\text{mm}$, \texttt{AUCJ}: $0.9251 \rightarrow 0.9262$, \texttt{AUCV}: $0.9273 \rightarrow 0.9290$). Only root-relative error increases slightly (\texttt{RRJ}: $6.38 \rightarrow 6.71\,\text{mm}$, \texttt{RRV}: $6.19 \rightarrow 6.51\,\text{mm}$, $\approx +0.3\,\text{mm}$), a minor trade-off in global wrist orientation in exchange for a $>24\,\text{mm}$ improvement in metric depth estimation.
+    \item \textbf{Trade-offs between regimes:} \texttt{HaMeR-pretrained} offers strong zero-shot generalization across arbitrary cameras, lighting, and subjects, but its canonical weak-perspective scale fails to match calibrated RealSense depth under object occlusions. Fine-tuning the decoder head directly resolves this domain gap within 3 epochs ($\sim 1\,\text{h}$ on a T4 GPU), while keeping the ViT backbone frozen and capping the schedule at 3 epochs curbs overfitting to the single-subject (80-scene) training subset.
 \end{itemize}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

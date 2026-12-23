@@ -225,10 +225,10 @@ def parse_args():
     parser.add_argument("--save_dir", type=str, default="checkpoints/hamer")
     parser.add_argument("--resume", type=str, default=None, help="Path to last_hamer.pth to resume")
 
-    parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--grad_accum", type=int, default=4, help="Effective batch = batch_size * grad_accum")
-    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate for mano_head")
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--grad_accum", type=int, default=2, help="Effective batch = batch_size * grad_accum")
+    parser.add_argument("--lr", type=float, default=1e-5, help="Learning rate for mano_head")
     parser.add_argument("--backbone_lr", type=float, default=1e-5, help="Learning rate for unfrozen ViT blocks")
     parser.add_argument("--weight_decay", type=float, default=1e-4)
     parser.add_argument("--warmup_ratio", type=float, default=0.1)
@@ -236,7 +236,7 @@ def parse_args():
     parser.add_argument(
         "--unfreeze_vit_blocks",
         type=int,
-        default=2,
+        default=0,
         help="0: head only, N>0: last N ViT blocks + head, -1: full ViT + head",
     )
     parser.add_argument("--no_grad_checkpointing", action="store_true")

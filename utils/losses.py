@@ -1,4 +1,4 @@
-"""Hand pose and mesh supervision losses for HaMeR fine-tuning on DexYCB."""
+"""Hand pose, mesh, and HOI multi-task supervision losses for DexYCB."""
 
 import torch
 import torch.nn as nn
@@ -172,5 +172,172 @@ class HaMeRHandLoss(nn.Module):
             "loss_v3d_cam": float(loss_v3d_cam.detach().item()),
             "loss_j2d": float(loss_j2d.detach().item()),
             "loss_betas": float(loss_betas.detach().item()),
+        }
+        return total, logs
+
+
+def rotmat_to_quat(R: torch.Tensor) -> torch.Tensor:
+    """Convert rotation matrices [..., 3, 3] to unit quaternions [..., 4] in (w, x, y, z) order.
+
+    Uses Shepperd's branch selection for numerical stability across all SO(3) rotations
+    (including 180-degree rotations) and matches models.hoi_model.quat_to_rotmat.
+    """
+    if R.shape[-2:] != (3, 3):
+        raise ValueError(f"Expected rotation matrices [..., 3, 3], got {tuple(R.shape)}.")
+    R = R.float()
+    r00, r01, r02 = R[..., 0, 0], R[..., 0, 1], R[..., 0, 2]
+    r10, r11, r12 = R[..., 1, 0], R[..., 1, 1], R[..., 1, 2]
+    r20, r21, r22 = R[..., 2, 0], R[..., 2, 1], R[..., 2, 2]
+
+    trace = r00 + r11 + r22
+    # Four candidate branches; pick the one with the largest diagonal term per sample.
+    s0 = torch.sqrt((1.0 + trace).clamp(min=1e-8)) * 2.0
+    q0 = torch.stack((0.25 * s0, (r21 - r12) / s0, (r02 - r20) / s0, (r10 - r01) / s0), dim=-1)
+
+    s1 = torch.sqrt((1.0 + r00 - r11 - r22).clamp(min=1e-8)) * 2.0
+    q1 = torch.stack(((r21 - r12) / s1, 0.25 * s1, (r01 + r10) / s1, (r02 + r20) / s1), dim=-1)
+
+    s2 = torch.sqrt((1.0 + r11 - r00 - r22).clamp(min=1e-8)) * 2.0
+    q2 = torch.stack(((r02 - r20) / s2, (r01 + r10) / s2, 0.25 * s2, (r12 + r21) / s2), dim=-1)
+
+    s3 = torch.sqrt((1.0 + r22 - r00 - r11).clamp(min=1e-8)) * 2.0
+    q3 = torch.stack(((r10 - r01) / s3, (r02 + r20) / s3, (r12 + r21) / s3, 0.25 * s3), dim=-1)
+
+    candidates = torch.stack((q0, q1, q2, q3), dim=-2)  # [..., 4, 4]
+    scores = torch.stack((trace, r00, r11, r22), dim=-1)  # [..., 4]
+    best = scores.argmax(dim=-1)  # [...]
+    gather_idx = best[..., None, None].expand(*best.shape, 1, 4)
+    q = torch.gather(candidates, dim=-2, index=gather_idx).squeeze(-2)
+    return F.normalize(q, p=2, dim=-1, eps=1e-8)
+
+
+def quaternion_mse_loss(pred_q: torch.Tensor, gt_q: torch.Tensor) -> torch.Tensor:
+    """Antipodal-invariant MSE between unit quaternions [B, 4], accounting for q == -q."""
+    pred_q = F.normalize(pred_q.float(), p=2, dim=-1, eps=1e-8)
+    gt_q = F.normalize(gt_q.to(pred_q), p=2, dim=-1, eps=1e-8)
+    mse_pos = (pred_q - gt_q).square().mean(dim=-1)
+    mse_neg = (pred_q + gt_q).square().mean(dim=-1)
+    return torch.minimum(mse_pos, mse_neg).mean()
+
+
+class HOILoss(nn.Module):
+    """Multi-task MSE loss for joint Hand-Object Interaction pose estimation (Part 3).
+
+    Supervises:
+    - L_mesh: MANO parameters (pose, betas), global hand translation, and 778-vertex mesh
+      (both camera-space and wrist-relative).
+    - L_joints: 21 wrist-relative 3D hand joints (Head 2) and anchored camera-space joints.
+    - L_obj: active object 3D translation and 3D rotation (antipodal-invariant quaternion MSE
+      + rotation matrix MSE).
+    - L_rel: relative hand-object 3D translation (obj_t - hand_trans).
+    """
+
+    def __init__(
+        self,
+        w_verts_cam: float = 50.0,
+        w_verts_rel: float = 100.0,
+        w_hand_trans: float = 50.0,
+        w_mano_pose: float = 0.5,
+        w_mano_betas: float = 0.05,
+        w_joints_rel: float = 100.0,
+        w_joints_cam: float = 50.0,
+        w_obj_t: float = 50.0,
+        w_obj_rot: float = 2.0,
+        w_rel_t: float = 50.0,
+    ) -> None:
+        super().__init__()
+        self.w_verts_cam = float(w_verts_cam)
+        self.w_verts_rel = float(w_verts_rel)
+        self.w_hand_trans = float(w_hand_trans)
+        self.w_mano_pose = float(w_mano_pose)
+        self.w_mano_betas = float(w_mano_betas)
+        self.w_joints_rel = float(w_joints_rel)
+        self.w_joints_cam = float(w_joints_cam)
+        self.w_obj_t = float(w_obj_t)
+        self.w_obj_rot = float(w_obj_rot)
+        self.w_rel_t = float(w_rel_t)
+
+    def forward(
+        self,
+        pred: dict[str, torch.Tensor],
+        batch: dict,
+        gt_vertices: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        # Compute all geometric MSE losses in float32 for numerical stability under AMP
+        pred_mano_pose = pred["pred_mano_pose"].float()       # [B, 48]
+        pred_mano_betas = pred["pred_mano_betas"].float()     # [B, 10]
+        pred_hand_trans = pred["pred_hand_trans"].float()     # [B, 3]
+        pred_vertices = pred["pred_vertices"].float()         # [B, 778, 3]
+        pred_joints_mano = pred["pred_joints_mano"].float()   # [B, 21, 3]
+        pred_joints_rel = pred["pred_joints_3d_rel"].float()  # [B, 21, 3]
+        pred_joints_cam = pred["pred_joints_3d"].float()      # [B, 21, 3]
+        pred_obj_t = pred["pred_obj_t"].float()               # [B, 3]
+        pred_obj_q = pred["pred_obj_q"].float()               # [B, 4] (w, x, y, z)
+        pred_obj_R = pred["pred_obj_R"].float()               # [B, 3, 3]
+
+        gt_mano_pose = batch["mano_pose"].to(pred_mano_pose)
+        gt_mano_betas = batch["mano_betas"].to(pred_mano_betas)
+        gt_hand_trans = batch["mano_trans"].to(pred_hand_trans)
+        gt_verts = gt_vertices.to(pred_vertices)
+        gt_joints_rel = batch["joint_3d_rel"].to(pred_joints_rel)
+        gt_joints_cam = batch["joint_3d"].to(pred_joints_cam)
+        gt_obj_t = batch["obj_t"].to(pred_obj_t)
+        gt_obj_R = batch["obj_R"].to(pred_obj_R)
+        gt_obj_q = rotmat_to_quat(gt_obj_R)
+
+        # 1. L_mesh: Head 1 (MANO parameters, global translation, camera & wrist-relative mesh)
+        loss_mano_pose = F.mse_loss(pred_mano_pose, gt_mano_pose)
+        loss_mano_betas = F.mse_loss(pred_mano_betas, gt_mano_betas)
+        loss_hand_trans = F.mse_loss(pred_hand_trans, gt_hand_trans)
+        loss_verts_cam = F.mse_loss(pred_vertices, gt_verts)
+        loss_verts_rel = F.mse_loss(
+            pred_vertices - pred_joints_mano[:, 0:1, :],
+            gt_verts - gt_joints_cam[:, 0:1, :],
+        )
+        loss_mesh = (
+            self.w_verts_cam * loss_verts_cam
+            + self.w_verts_rel * loss_verts_rel
+            + self.w_hand_trans * loss_hand_trans
+            + self.w_mano_pose * loss_mano_pose
+            + self.w_mano_betas * loss_mano_betas
+        )
+
+        # 2. L_joints: Head 2 (wrist-relative 21 joints + camera-space anchored joints)
+        loss_joints_rel = F.mse_loss(pred_joints_rel, gt_joints_rel)
+        loss_joints_cam = F.mse_loss(pred_joints_cam, gt_joints_cam)
+        loss_joints = (
+            self.w_joints_rel * loss_joints_rel
+            + self.w_joints_cam * loss_joints_cam
+        )
+
+        # 3. L_obj: Head 3 (object 3D translation + rotation via unit quaternion and SO(3) matrix)
+        loss_obj_t = F.mse_loss(pred_obj_t, gt_obj_t)
+        loss_obj_q = quaternion_mse_loss(pred_obj_q, gt_obj_q)
+        loss_obj_R = F.mse_loss(pred_obj_R, gt_obj_R)
+        loss_obj_rot = loss_obj_q + 0.5 * loss_obj_R
+        loss_obj = self.w_obj_t * loss_obj_t + self.w_obj_rot * loss_obj_rot
+
+        # 4. L_rel: Relative hand-object 3D translation
+        loss_rel_t = F.mse_loss(pred_obj_t - pred_hand_trans, gt_obj_t - gt_hand_trans)
+        loss_rel = self.w_rel_t * loss_rel_t
+
+        total = loss_mesh + loss_joints + loss_obj + loss_rel
+
+        logs = {
+            "loss_total": float(total.detach().item()),
+            "loss_mesh": float(loss_mesh.detach().item()),
+            "loss_joints": float(loss_joints.detach().item()),
+            "loss_obj": float(loss_obj.detach().item()),
+            "loss_rel": float(loss_rel.detach().item()),
+            "raw_verts_cam": float(loss_verts_cam.detach().item()),
+            "raw_verts_rel": float(loss_verts_rel.detach().item()),
+            "raw_hand_trans": float(loss_hand_trans.detach().item()),
+            "raw_mano_pose": float(loss_mano_pose.detach().item()),
+            "raw_joints_rel": float(loss_joints_rel.detach().item()),
+            "raw_joints_cam": float(loss_joints_cam.detach().item()),
+            "raw_obj_t": float(loss_obj_t.detach().item()),
+            "raw_obj_q": float(loss_obj_q.detach().item()),
+            "raw_obj_R": float(loss_obj_R.detach().item()),
+            "raw_rel_t": float(loss_rel_t.detach().item()),
         }
         return total, logs

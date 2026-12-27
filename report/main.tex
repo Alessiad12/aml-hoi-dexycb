@@ -3,10 +3,13 @@
 \usepackage[margin=2.2cm]{geometry}
 \usepackage{graphicx}
 \usepackage{amsmath}
+\usepackage{amssymb}
 \usepackage{booktabs}
 \usepackage{enumitem}
 \usepackage{hyperref}
 \usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
 
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{0.5em}
@@ -120,14 +123,76 @@ Starting from the official pre-trained HaMeR checkpoint, we freeze the ViT-H vis
 
 \section{Mandatory Part 3: HOI Pose Estimation Model}
 
-\textbf{Model Architecture \& Multi-Task Loss}
-To jointly estimate hand and object poses, we extend the pre-trained HaMeR backbone by keeping its Vision Transformer (ViT) encoder frozen as a spatial feature extractor over hand-centered RGB crops. Spatial feature maps are aggregated via adaptive average pooling and a shared projection layer into a compact latent vector. Three specialized MLP heads operate on this representation:
-\begin{enumerate}
-    \item A first hand head predicting parametric MANO pose parameters ($\theta, \beta$) and global translation \cite{romero2022mano};
-    \item A second hand head directly regressing relative 3D coordinates for the 21 hand joints;
-    \item An object pose head taking the shared latent vector concatenated with an object category embedding to predict 3D translation and normalized unit quaternions for 3D rotation.
+\textbf{Model Architecture}
+To jointly estimate hand and active-object 3D poses, we implement \texttt{HOIModel} (\texttt{models/hoi\_model.py}), extending the pre-trained HaMeR ViT-H encoder \cite{pavlakos2024hamer} as a frozen spatial feature extractor ($630.91\,\text{M}$ frozen parameters, kept strictly in evaluation mode). Given a hand-centered $256\times256$ RGB crop (laterally cropped to $256\times192$ as expected by HaMeR's ViT-H), the frozen backbone outputs spatial feature maps of shape $[B, 1280, 16, 12]$, which are aggregated via \texttt{AdaptiveAvgPool2d(1,1)} into a $1280$-D visual descriptor. Because a centered hand crop alone is ambiguous with respect to global camera-space position and depth, we concatenate this pooled visual vector with an $8$-D normalized geometric conditioning vector ($c_x/W$, $c_y/H$, $b/W$, $f_x/W$, $f_y/H$, $p_{px}/W$, $p_{py}/H$, $\mathbb{I}_{\text{left}}$) encoding crop center, box scale, calibrated DexYCB intrinsics $K$, and hand laterality. A shared 2-layer projection MLP ($1288 \rightarrow 512 \rightarrow 512$ with \texttt{LayerNorm}, \texttt{GELU}, and \texttt{Dropout}~$0.1$) maps the combined vector to a compact $512$-D shared latent representation $z$, which feeds three specialized 3-layer MLP heads (hidden dimension $512$, \texttt{LayerNorm} + \texttt{GELU}; \textbf{$2.61\,\text{M} / 633.52\,\text{M}$} trainable parameters, $0.41\%$ of total, yielding $\sim 10\,\text{MB}$ compact checkpoints; see Figure~\ref{fig:hoi_architecture}):
+\begin{enumerate}[nosep]
+    \item \textbf{Hand MANO Head ($512 \rightarrow 61$):} predicts $48$ MANO pose parameters (3 axis-angle global orientation + 45 PCA pose coefficients), $10$ shape coefficients ($\beta$), and $3$D camera-space hand translation $t_h$ (bias-initialized at $[0, 0, 0.8]\,\text{m}$ in front of the camera). Predictions pass through a frozen \texttt{DifferentiableMANO} module supporting both right and left hands (verified at $0.0001\,\text{mm}$ max joint error against DexYCB GT) to reconstruct camera-space 778-vertex meshes (\texttt{pred\_vertices}) and 21 MANO joints (\texttt{pred\_joints\_mano}) while propagating gradients back to the head.
+    \item \textbf{Hand 3D Joints Head ($512 \rightarrow 63$):} directly regresses $21$ wrist-relative 3D hand joint coordinates (\texttt{pred\_joints\_3d\_rel}, anchored at joint $0 = \mathbf{0}$), which are translated into camera space using the predicted MANO wrist (\texttt{pred\_joints\_3d}).
+    \item \textbf{Object 6D Pose Head ($512 + 64 \rightarrow 7$):} concatenates $z$ with a learned $64$-D YCB category embedding (\texttt{nn.Embedding(21, 64)}) to regress the active object's 3D translation (\texttt{pred\_obj\_t}, bias-initialized at $[0, 0, 0.8]\,\text{m}$) and a unit-normalized $(w, x, y, z)$ quaternion (\texttt{pred\_obj\_q}, bias-initialized at $[1, 0, 0, 0]$), converted differentiably into a proper rotation matrix $R \in SO(3)$ (\texttt{pred\_obj\_R}) via \texttt{quat\_to\_rotmat}.
 \end{enumerate}
 
+\begin{figure}[htbp]
+    \centering
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[
+        font=\sffamily\footnotesize,
+        >=Stealth,
+        node distance=0.55cm and 0.65cm,
+        box/.style={rectangle, rounded corners=3pt, draw=black!70, thick, align=center, inner sep=5pt, minimum height=0.95cm},
+        frozen/.style={box, fill=orange!15, draw=orange!70!black, dashed},
+        trainable/.style={box, fill=blue!10, draw=blue!60!black},
+        head/.style={box, fill=green!10, draw=green!55!black, minimum width=2.8cm},
+        outbox/.style={box, fill=gray!10, draw=gray!60!black, minimum width=2.5cm},
+        inp/.style={box, fill=cyan!10, draw=cyan!60!black},
+        op/.style={circle, draw=black!70, thick, fill=white, inner sep=1.5pt, font=\sffamily\scriptsize\bfseries},
+        arrow/.style={->, thick, draw=black!75}
+    ]
+        % Inputs & Frozen Backbone
+        \node[inp] (rgb) {\textbf{RGB Crop}\\$256\times256$\\(ViT: $256\times192$)};
+        \node[frozen, right=of rgb] (vit) {\textbf{HaMeR ViT-H}\\(Frozen, $630.9\text{M}$)\\$[B, 1280, 16, 12]$};
+        \node[trainable, right=of vit] (pool) {\textbf{AdaptiveAvgPool}\\$[B, 1280]$};
+        \node[inp, below=0.75cm of pool] (geom) {\textbf{Crop/Cam/Side}\\$c_x,c_y,b,K,\mathbb{I}_{\text{left}}$\\$[B, 8]$};
+        \node[op, right=0.5cm of pool] (cat1) {$\oplus$};
+        \node[trainable, right=0.5cm of cat1] (proj) {\textbf{Shared Proj.}\\$1288 \to 512$\\LN + GELU};
+        \node[trainable, fill=purple!10, draw=purple!60!black, right=0.5cm of proj] (lat) {\textbf{Latent $z$}\\$[B, 512]$};
+
+        % Three Specialized Heads
+        \node[head, right=1.1cm of lat, yshift=1.55cm] (h1) {\textbf{Head 1: MANO MLP}\\$512 \to 61$\\$(\theta_{48}, \beta_{10}, t_h)$};
+        \node[head, right=1.1cm of lat] (h2) {\textbf{Head 2: Joints MLP}\\$512 \to 63$\\21 rel.\ joints};
+        \node[head, right=1.1cm of lat, yshift=-1.55cm] (h3) {\textbf{Head 3: Object MLP}\\$576 \to 7$\\$(t_{\text{obj}}, q_{\text{obj}})$};
+
+        % Object Embedding
+        \node[inp, below=0.55cm of lat] (objcls) {\textbf{Object Class}\\$\text{Emb}(21, 64)$};
+
+        % Outputs / Differentiable Layers
+        \node[frozen, right=0.6cm of h1] (mano) {\textbf{Diff.\ MANO}\\(Frozen, R/L)\\$V[778,3],\, J_m[21,3]$};
+        \node[outbox, right=0.6cm of h2] (jout) {\textbf{3D Hand Joints}\\$J_{\text{rel}} + J_m[0]$\\$[B, 21, 3]$};
+        \node[outbox, right=0.6cm of h3] (oout) {\textbf{6D Object Pose}\\$t_{\text{obj}}[3],\, \text{quat}\!\to\!R[3,3]$};
+
+        % Connections
+        \draw[arrow] (rgb) -- (vit);
+        \draw[arrow] (vit) -- (pool);
+        \draw[arrow] (pool) -- (cat1);
+        \draw[arrow] (geom) -| (cat1);
+        \draw[arrow] (cat1) -- (proj);
+        \draw[arrow] (proj) -- (lat);
+
+        \draw[arrow] (lat.east) -- ++(0.45,0) |- (h1.west);
+        \draw[arrow] (lat.east) -- (h2.west);
+        \draw[arrow] (lat.east) -- ++(0.45,0) |- ([yshift=4pt]h3.west);
+        \draw[arrow] (objcls.east) -| ([xshift=-0.4cm,yshift=-4pt]h3.west) -- ([yshift=-4pt]h3.west);
+
+        \draw[arrow] (h1) -- (mano);
+        \draw[arrow] (h2) -- (jout);
+        \draw[arrow] (mano.south) -- (jout.north) node[midway, right, font=\sffamily\tiny] {wrist};
+        \draw[arrow] (h3) -- (oout);
+    \end{tikzpicture}%
+    }
+    \caption{Architecture of \texttt{HOIModel} (\texttt{models/hoi\_model.py}). Dashed orange blocks are frozen ($630.91\,\text{M}$ parameters); solid blue/green/purple blocks are trainable ($2.61\,\text{M}$ parameters, $0.41\%$ of total). The shared $512$-D latent vector $z$ also serves as the feature interface for Extension~1 (\texttt{ContactNet}).}
+    \label{fig:hoi_architecture}
+\end{figure}
+
+\textbf{Multi-Task Loss}
 The network is trained end-to-end (with frozen backbone) using a weighted multi-task Mean Squared Error (MSE) objective supervising 3D hand translations, 3D object pose, and relative hand-object translations:
 \begin{equation}
     \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{mesh}} + \mathcal{L}_{\text{obj}} + \mathcal{L}_{\text{joints}} + \dots

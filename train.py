@@ -534,7 +534,7 @@ def main():
         # Combined selection metric balancing hand mesh, hand joints, object ADD, and PD
         obj_err = val_metrics.get("ADD_mm", val_metrics["obj_trans_mm"])
         pd_err = val_metrics.get("PD_mm", 0.0)
-        val_score = val_metrics["MPVPE_mm"] + val_metrics["MPJPE_mm"] + obj_err + 15.0 * pd_err
+        val_score = val_metrics["MPVPE_mm"] + val_metrics["MPJPE_mm"] + 2.0 * obj_err + 20.0 * pd_err
 
         add_str = (
             f"ADD={val_metrics['ADD_mm']:.2f} mm"

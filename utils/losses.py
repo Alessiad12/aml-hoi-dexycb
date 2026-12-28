@@ -266,6 +266,7 @@ class HOILoss(nn.Module):
     def _geometric_obj_and_pen_losses(
         self,
         pred_vertices: torch.Tensor,
+        pred_hand_trans: torch.Tensor,
         pred_obj_R: torch.Tensor,
         pred_obj_t: torch.Tensor,
         gt_obj_R: torch.Tensor,
@@ -273,7 +274,7 @@ class HOILoss(nn.Module):
         ycb_ids: torch.Tensor,
         ycb_geom: dict[int, dict[str, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute differentiable 3D ADD MSE and hand-into-object penetration penalty."""
+        """Compute differentiable 3D ADD MSE and rigid-hand penetration penalty."""
         device = pred_vertices.device
         add_acc = torch.zeros((), device=device, dtype=torch.float32)
         pen_acc = torch.zeros((), device=device, dtype=torch.float32)
@@ -304,8 +305,11 @@ class HOILoss(nn.Module):
                 bmin = geom["bmin"].to(device=device, dtype=torch.float32) - self.pen_margin
                 bmax = geom["bmax"].to(device=device, dtype=torch.float32) + self.pen_margin
 
-                # Detach object pose so penetration pushes hand vertices without degrading object ADD
-                v_obj = torch.bmm(pred_vertices[mask] - p_t.detach()[:, None, :], p_R.detach())  # [k, 778, 3]
+                # Translate hand rigidly inside L_pen (detach local finger shape and object pose)
+                # so penetration avoidance never warps MANO fingers (PAV) or object ADD.
+                h_t = pred_hand_trans[mask][:, None, :]
+                v_rigid = (pred_vertices[mask] - h_t).detach() + h_t
+                v_obj = torch.bmm(v_rigid - p_t.detach()[:, None, :], p_R.detach())  # [k, 778, 3]
                 in_aabb = ((v_obj >= bmin) & (v_obj <= bmax)).all(dim=-1)
                 with torch.no_grad():
                     nn_idx = torch.cdist(v_obj, surf_pts).argmin(dim=-1)  # [k, 778]
@@ -390,7 +394,7 @@ class HOILoss(nn.Module):
         # 5. L_add & L_pen: Direct 3D object ADD MSE + differentiable penetration penalty
         if ycb_geom and "ycb_id" in batch and (self.w_add > 0.0 or self.w_pen > 0.0):
             raw_add, raw_pen = self._geometric_obj_and_pen_losses(
-                pred_vertices, pred_obj_R, pred_obj_t, gt_obj_R, gt_obj_t, batch["ycb_id"], ycb_geom
+                pred_vertices, pred_hand_trans, pred_obj_R, pred_obj_t, gt_obj_R, gt_obj_t, batch["ycb_id"], ycb_geom
             )
             loss_add = self.w_add * raw_add
             loss_pen = self.w_pen * raw_pen

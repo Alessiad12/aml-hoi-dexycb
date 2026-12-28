@@ -147,7 +147,9 @@ class HOIModel(nn.Module):
         hidden_dim: int = 512,
         obj_emb_dim: int = 64,
         num_obj_classes: int = len(YCB_CLASSES),
-        dropout: float = 0.1,
+        dropout: float = 0.3,
+        pool_grid: int = 2,
+        use_camera_ray: bool = True,
         backbone: nn.Module | None = None,
     ) -> None:
         super().__init__()
@@ -162,11 +164,17 @@ class HOIModel(nn.Module):
         self.backbone.eval()
         self.mano = DifferentiableMANO(mano_dir)
         self.mano.eval()
+        self.pool_grid = int(pool_grid)
+        self.use_camera_ray = bool(use_camera_ray)
         feat_dim = int(getattr(self.backbone, "embed_dim", 1280))
+        pooled_dim = feat_dim * self.pool_grid * self.pool_grid
         geom_dim = 8  # [cx/W, cy/H, box_size/W, fx/W, fy/H, ppx/W, ppy/H, is_left]
-        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.pool = nn.AdaptiveAvgPool2d((self.pool_grid, self.pool_grid))
+        self.feat_drop = nn.Dropout(dropout)
+        if self.use_camera_ray:
+            self.hand_scale_prior = nn.Parameter(torch.tensor(0.35, dtype=torch.float32))
         self.shared_proj = nn.Sequential(
-            nn.Linear(feat_dim + geom_dim, latent_dim),
+            nn.Linear(pooled_dim + geom_dim, latent_dim),
             nn.LayerNorm(latent_dim),
             nn.GELU(),
             nn.Dropout(dropout),
@@ -174,7 +182,7 @@ class HOIModel(nn.Module):
             nn.LayerNorm(latent_dim),
             nn.GELU(),
         )
-        # Head 1: Hand MANO parameters (48 pose + 10 betas + 3 global translation)
+        # Head 1: Hand MANO parameters (48 pose + 10 betas + 3 global translation/ray residual)
         self.hand_mano_head = _make_mlp(latent_dim, hidden_dim, 48 + 10 + 3, dropout=dropout)
         # Head 2: Direct wrist-relative 3D coordinates for 21 hand joints
         self.hand_joints_head = _make_mlp(latent_dim, hidden_dim, NUM_JOINTS * 3, dropout=dropout)
@@ -184,12 +192,13 @@ class HOIModel(nn.Module):
         self._init_output_heads()
 
     def _init_output_heads(self) -> None:
-        #Start translations in front of the camera (~0.8 m) and object rotation near identity.
+        #Start translations near the camera ray (or 0.8 m fallback) and object rotation near identity.
         mano_out = self.hand_mano_head[-1]
         nn.init.normal_(mano_out.weight, std=0.01)
         nn.init.zeros_(mano_out.bias)
-        with torch.no_grad():
-            mano_out.bias[58:61] = torch.tensor([0.0, 0.0, 0.8])
+        if not self.use_camera_ray:
+            with torch.no_grad():
+                mano_out.bias[58:61] = torch.tensor([0.0, 0.0, 0.8])
         joints_out = self.hand_joints_head[-1]
         nn.init.normal_(joints_out.weight, std=0.01)
         nn.init.zeros_(joints_out.bias)
@@ -197,8 +206,32 @@ class HOIModel(nn.Module):
         nn.init.normal_(obj_out.weight, std=0.01)
         nn.init.zeros_(obj_out.bias)
         with torch.no_grad():
-            obj_out.bias[0:3] = torch.tensor([0.0, 0.0, 0.8])        # obj_t
-            obj_out.bias[3:7] = torch.tensor([1.0, 0.0, 0.0, 0.0])   # identity quat (w, x, y, z)
+            if not self.use_camera_ray:
+                obj_out.bias[0:3] = torch.tensor([0.0, 0.0, 0.8])        # obj_t
+            obj_out.bias[3:7] = torch.tensor([1.0, 0.0, 0.0, 0.0])       # identity quat (w, x, y, z)
+
+    def _backproject_hand_trans(self, raw_t: torch.Tensor, batch: dict) -> torch.Tensor:
+        #Map predicted (du, dv, d_log_z) onto the calibrated 3D camera ray of the hand crop.
+        raw_t = raw_t.float()
+        batch_size = raw_t.shape[0]
+        if not all(k in batch for k in ("box_center", "box_size", "K")):
+            return raw_t + raw_t.new_tensor([[0.0, 0.0, 0.8]])
+        box_center = batch["box_center"].to(raw_t)
+        box_size = batch["box_size"].to(raw_t).reshape(batch_size, 1).clamp(min=1.0)
+        K = batch["K"].to(raw_t)
+        fx = K[:, 0, 0:1].clamp(min=1.0)
+        fy = K[:, 1, 1:2].clamp(min=1.0)
+        ppx = K[:, 0, 2:3]
+        ppy = K[:, 1, 2:3]
+        f_mean = 0.5 * (fx + fy)
+        scale_m = self.hand_scale_prior.to(raw_t).clamp(min=0.1, max=1.0)
+        z_prior = (f_mean * scale_m) / box_size
+        z = z_prior * torch.exp(raw_t[:, 2:3].clamp(-1.0, 1.0))
+        u = box_center[:, 0:1] + raw_t[:, 0:1] * box_size
+        v = box_center[:, 1:2] + raw_t[:, 1:2] * box_size
+        x = (u - ppx) * z / fx
+        y = (v - ppy) * z / fy
+        return torch.cat([x, y, z], dim=1)
 
     def train(self, mode: bool = True):
         #Keep frozen ViT backbone and MANO layers in eval mode even during training.
@@ -263,14 +296,17 @@ class HOIModel(nn.Module):
         with torch.no_grad():
             spatial_feats = self.backbone(vit_in)  # [B, 1280, 16, 12]
         # 2. Adaptive average pooling + geometry conditioning -> shared latent vector
-        pooled = self.pool(spatial_feats).flatten(1)  # [B, 1280]
+        pooled = self.feat_drop(self.pool(spatial_feats).flatten(1))
         geom = self._encode_geometry(batch, batch_size, pooled.device, pooled.dtype)
         latent = self.shared_proj(torch.cat([pooled, geom], dim=1))  # [B, 512]
         # 3. Head 1: Hand MANO parameters + differentiable MANO surface/joints
         mano_raw = self.hand_mano_head(latent)  # [B, 61]
         pred_mano_pose = mano_raw[:, :48]
         pred_mano_betas = mano_raw[:, 48:58]
-        pred_hand_trans = mano_raw[:, 58:61]
+        if self.use_camera_ray:
+            pred_hand_trans = self._backproject_hand_trans(mano_raw[:, 58:61], batch)
+        else:
+            pred_hand_trans = mano_raw[:, 58:61]
         pred_vertices, pred_joints_mano = self.mano(
             pred_mano_pose, pred_hand_trans, pred_mano_betas, mano_side
         )
@@ -281,7 +317,10 @@ class HOIModel(nn.Module):
         # 5. Head 3: Active object 6D pose conditioned on object category embedding
         obj_emb = self.obj_embedding(obj_class.to(device=latent.device, dtype=torch.long))
         obj_raw = self.obj_pose_head(torch.cat([latent, obj_emb], dim=1))  # [B, 7]
-        pred_obj_t = obj_raw[:, :3]
+        if self.use_camera_ray:
+            pred_obj_t = pred_hand_trans + obj_raw[:, :3].float()
+        else:
+            pred_obj_t = obj_raw[:, :3]
         pred_obj_q = F.normalize(obj_raw[:, 3:7], p=2, dim=-1, eps=1e-8)
         pred_obj_R = quat_to_rotmat(pred_obj_q)
         return {

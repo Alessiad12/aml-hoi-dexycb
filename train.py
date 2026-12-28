@@ -31,28 +31,73 @@ def build_lr_lambda(warmup_steps: int, total_steps: int):
     return lr_lambda
 
 
-def load_ycb_point_clouds(
+def load_ycb_training_geometry(
     models_dir: str | Path,
     device: torch.device,
-    max_points: int = 512,
-) -> dict[int, torch.Tensor]:
-    """Load subsampled YCB 3D object point clouds (meters) for fast validation ADD."""
+    *,
+    max_add_points: int = 256,
+    max_surf_points: int = 512,
+) -> dict[int, dict[str, torch.Tensor]]:
+    """Load YCB point clouds, outward surface samples/normals, and meshes for ADD & PD."""
     models_dir = Path(models_dir)
     if not models_dir.is_dir():
         return {}
-    clouds: dict[int, torch.Tensor] = {}
+    import trimesh
+
+    geom: dict[int, dict[str, torch.Tensor]] = {}
     for ycb_id, name in YCB_CLASSES.items():
-        pts_path = models_dir / name / "points.xyz"
-        if not pts_path.is_file():
+        obj_dir = models_dir / name
+        if not obj_dir.is_dir():
             continue
-        pts = np.loadtxt(pts_path, dtype=np.float32)
-        if pts.ndim == 1:
-            pts = pts[None, :]
-        if pts.shape[0] > max_points:
-            stride = np.linspace(0, pts.shape[0] - 1, max_points, dtype=np.int64)
+
+        entry: dict[str, torch.Tensor] = {}
+        obj_path = obj_dir / "textured_simple.obj"
+        if not obj_path.is_file():
+            obj_path = obj_dir / "textured.obj"
+
+        mesh_verts = None
+        if obj_path.is_file():
+            mesh = trimesh.load(str(obj_path), force="mesh")
+            if mesh.is_watertight and mesh.volume < 0:
+                mesh.invert()
+            v_np = np.asarray(mesh.vertices, dtype=np.float32)
+            f_np = np.asarray(mesh.faces, dtype=np.int64)
+            mesh_verts = v_np
+
+            surf_pts, face_idx = trimesh.sample.sample_surface(mesh, max_surf_points)
+            surf_pts = np.asarray(surf_pts, dtype=np.float32)
+            surf_norms = np.asarray(mesh.face_normals[face_idx], dtype=np.float32)
+            # Ensure normals point outward from mesh centroid
+            centroid = v_np.mean(axis=0, keepdims=True)
+            if float(((surf_pts - centroid) * surf_norms).sum(axis=-1).mean()) < 0.0:
+                surf_norms = -surf_norms
+            norm_len = np.linalg.norm(surf_norms, axis=-1, keepdims=True).clip(min=1e-8)
+            surf_norms = surf_norms / norm_len
+
+            entry["surf_points"] = torch.from_numpy(surf_pts).to(device=device, dtype=torch.float32)
+            entry["surf_normals"] = torch.from_numpy(surf_norms).to(device=device, dtype=torch.float32)
+            entry["bmin"] = torch.from_numpy(v_np.min(axis=0)).to(device=device, dtype=torch.float32)
+            entry["bmax"] = torch.from_numpy(v_np.max(axis=0)).to(device=device, dtype=torch.float32)
+            entry["mesh_vertices"] = torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
+            entry["mesh_faces"] = torch.from_numpy(f_np).to(device=device, dtype=torch.long)
+
+        pts_path = obj_dir / "points.xyz"
+        if pts_path.is_file():
+            pts = np.loadtxt(pts_path, dtype=np.float32)
+            if pts.ndim == 1:
+                pts = pts[None, :]
+        elif mesh_verts is not None:
+            pts = mesh_verts
+        else:
+            continue
+
+        if pts.shape[0] > max_add_points:
+            stride = np.linspace(0, pts.shape[0] - 1, max_add_points, dtype=np.int64)
             pts = pts[stride]
-        clouds[ycb_id] = torch.from_numpy(pts).to(device=device, dtype=torch.float32)
-    return clouds
+        entry["add_points"] = torch.from_numpy(pts).to(device=device, dtype=torch.float32)
+        geom[ycb_id] = entry
+
+    return geom
 
 
 def load_hoi_weights(
@@ -103,6 +148,7 @@ def train_one_epoch(
     grad_accum: int,
     max_grad_norm: float,
     use_amp: bool,
+    ycb_geom: dict[int, dict[str, torch.Tensor]] | None = None,
     max_batches: int | None = None,
 ) -> dict[str, float]:
     """Run one HOI training epoch with frozen ViT, AMP fp16, grad accumulation, and clipping."""
@@ -122,7 +168,7 @@ def train_one_epoch(
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             pred = model(model_batch)
 
-        loss, logs = criterion(pred, batch, gt_verts)
+        loss, logs = criterion(pred, batch, gt_verts, ycb_geom=ycb_geom)
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite loss at epoch {epoch} step {step}: {logs}")
 
@@ -142,8 +188,8 @@ def train_one_epoch(
         num_batches += 1
         pbar.set_postfix(
             loss=f"{logs['loss_total']:.4f}",
-            mesh=f"{logs['loss_mesh']:.3f}",
             obj=f"{logs['loss_obj']:.3f}",
+            pen=f"{logs['loss_pen']:.3f}",
         )
 
         if max_batches is not None and step >= max_batches:
@@ -159,11 +205,11 @@ def validate_epoch(
     criterion: HOILoss,
     device: torch.device,
     *,
-    ycb_clouds: dict[int, torch.Tensor] | None = None,
+    ycb_geom: dict[int, dict[str, torch.Tensor]] | None = None,
     use_amp: bool = True,
     max_batches: int | None = None,
 ) -> dict[str, float]:
-    """Evaluate validation loss, all 8 hand metrics, and object pose metrics (incl. ADD)."""
+    """Evaluate validation loss, all 8 hand metrics, ADD, and exact PD."""
     model.eval()
     thresholds = torch.linspace(0.0, 50.0, 51, device=device)
     totals: dict[str, float] = {}
@@ -172,6 +218,8 @@ def validate_epoch(
     num_batches = 0
     add_sum = 0.0
     add_count = 0
+    pd_sum = 0.0
+    pd_count = 0
 
     total_iters = len(loader) if max_batches is None else min(len(loader), max_batches)
     for step, batch in enumerate(tqdm(loader, total=total_iters, desc="Val"), start=1):
@@ -181,7 +229,7 @@ def validate_epoch(
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             pred = model(model_batch)
 
-        _, logs = criterion(pred, batch, gt_verts)
+        _, logs = criterion(pred, batch, gt_verts, ycb_geom=ycb_geom)
         for key, value in logs.items():
             loss_totals[key] = loss_totals.get(key, 0.0) + value
         num_batches += 1
@@ -202,7 +250,7 @@ def validate_epoch(
         # Geodesic rotation error in degrees: arccos((tr(R_pred^T R_gt) - 1) / 2)
         rel_R = torch.bmm(pred_obj_R.transpose(1, 2), gt_obj_R)
         cos_theta = ((rel_R[:, 0, 0] + rel_R[:, 1, 1] + rel_R[:, 2, 2]) - 1.0) * 0.5
-        rot_err_deg = torch.rad2deg(torch.acos(cos_theta.clamp(-1.0 + 1e-6, 1.0 - 1e-6)))
+        rot_err_deg = torch.rad2deg(torch.acos(cos_theta.clamp(-1.0, 1.0)))
         obj_trans_mm = torch.linalg.vector_norm(pred_obj_t - gt_obj_t, dim=-1) * 1000.0
 
         scores = {
@@ -220,17 +268,26 @@ def validate_epoch(
         for key, values in scores.items():
             totals[key] = totals.get(key, 0.0) + float(values.double().sum().item())
 
-        if ycb_clouds:
-            ycb_ids = batch["ycb_id"].tolist()
-            for i, ycb_id in enumerate(ycb_ids):
-                pts = ycb_clouds.get(int(ycb_id))
-                if pts is None:
+        if ycb_geom:
+            ycb_ids = batch["ycb_id"].to(device=device, dtype=torch.long)
+            for yid_val in ycb_ids.unique().tolist():
+                g = ycb_geom.get(int(yid_val))
+                if g is None:
                     continue
-                pred_pts = pts @ pred_obj_R[i].T + pred_obj_t[i]
-                gt_pts = pts @ gt_obj_R[i].T + gt_obj_t[i]
-                add_i = torch.linalg.vector_norm(pred_pts - gt_pts, dim=-1).mean() * 1000.0
-                add_sum += float(add_i.item())
-                add_count += 1
+                mask = ycb_ids == int(yid_val)
+                k = int(mask.sum().item())
+                if "add_points" in g:
+                    add_vals = metrics.add_mm(
+                        pred_obj_R[mask], pred_obj_t[mask], gt_obj_R[mask], gt_obj_t[mask], g["add_points"]
+                    )
+                    add_sum += float(add_vals.double().sum().item())
+                    add_count += k
+                if "mesh_vertices" in g and "mesh_faces" in g:
+                    pd_vals = metrics.penetration_depth_mm(
+                        pred_v[mask], pred_obj_R[mask], pred_obj_t[mask], g["mesh_vertices"], g["mesh_faces"]
+                    )
+                    pd_sum += float(pd_vals.double().sum().item())
+                    pd_count += k
 
         count += pred_v.shape[0]
         if max_batches is not None and step >= max_batches:
@@ -239,6 +296,8 @@ def validate_epoch(
     result = {key: val / max(count, 1) for key, val in totals.items()}
     if add_count > 0:
         result["ADD_mm"] = add_sum / add_count
+    if pd_count > 0:
+        result["PD_mm"] = pd_sum / pd_count
     result["val_loss_total"] = loss_totals.get("loss_total", 0.0) / max(num_batches, 1)
     return result
 
@@ -249,21 +308,23 @@ def parse_args():
     parser.add_argument("--mano_dir", type=str, required=True)
     parser.add_argument("--models_dir", type=str, default=None)
     parser.add_argument("--checkpoint", type=str, required=True, help="Pretrained HaMeR .ckpt")
-    parser.add_argument("--save_dir", type=str, default="checkpoints/hoi")
+    parser.add_argument("--save_dir", type=str, default="checkpoints/hoi_v2")
     parser.add_argument("--resume", type=str, default=None, help="Path to last_hoi.pth to resume")
 
     # Model hyperparameters
     parser.add_argument("--latent_dim", type=int, default=512)
     parser.add_argument("--hidden_dim", type=int, default=512)
     parser.add_argument("--obj_emb_dim", type=int, default=64)
-    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--pool_grid", type=int, default=2)
+    parser.add_argument("--no_camera_ray", action="store_true")
 
     # Optimization hyperparameters
-    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--grad_accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight_decay", type=float, default=1e-4)
+    parser.add_argument("--weight_decay", type=float, default=1e-2)
     parser.add_argument("--warmup_ratio", type=float, default=0.05)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--no_amp", action="store_true")
@@ -279,8 +340,11 @@ def parse_args():
     parser.add_argument("--w_joints_rel", type=float, default=100.0)
     parser.add_argument("--w_joints_cam", type=float, default=50.0)
     parser.add_argument("--w_obj_t", type=float, default=50.0)
-    parser.add_argument("--w_obj_rot", type=float, default=2.0)
+    parser.add_argument("--w_obj_rot", type=float, default=4.0)
     parser.add_argument("--w_rel_t", type=float, default=50.0)
+    parser.add_argument("--w_add", type=float, default=50.0)
+    parser.add_argument("--w_pen", type=float, default=150.0)
+    parser.add_argument("--pen_margin", type=float, default=0.003)
 
     # Logging & debugging
     parser.add_argument("--wandb_project", type=str, default="aml-hoi-dexycb")
@@ -348,9 +412,10 @@ def main():
     )
 
     models_dir = Path(args.models_dir) if args.models_dir is not None else Path(args.data_dir) / "models"
-    ycb_clouds = load_ycb_point_clouds(models_dir, device=device)
-    print(f"Loaded YCB point clouds for validation ADD: {len(ycb_clouds)}/{len(YCB_CLASSES)}")
+    ycb_geom = load_ycb_training_geometry(models_dir, device=device)
+    print(f"Loaded YCB geometry (ADD + PD) for {len(ycb_geom)}/{len(YCB_CLASSES)} objects")
 
+    use_camera_ray = not args.no_camera_ray
     model = HOIModel(
         checkpoint_path=args.checkpoint,
         mano_dir=args.mano_dir,
@@ -358,6 +423,8 @@ def main():
         hidden_dim=args.hidden_dim,
         obj_emb_dim=args.obj_emb_dim,
         dropout=args.dropout,
+        pool_grid=args.pool_grid,
+        use_camera_ray=use_camera_ray,
     ).to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -392,7 +459,13 @@ def main():
         w_obj_t=args.w_obj_t,
         w_obj_rot=args.w_obj_rot,
         w_rel_t=args.w_rel_t,
+        w_add=args.w_add,
+        w_pen=args.w_pen,
+        pen_margin=args.pen_margin,
     )
+
+    saved_args = dict(vars(args))
+    saved_args["use_camera_ray"] = use_camera_ray
 
     start_epoch = 1
     best_val_score = float("inf")
@@ -423,7 +496,7 @@ def main():
         wandb_run = wandb.init(
             project=args.wandb_project,
             name=args.wandb_run_name,
-            config=vars(args),
+            config=saved_args,
             resume="allow",
         )
 
@@ -440,6 +513,7 @@ def main():
             grad_accum=args.grad_accum,
             max_grad_norm=args.max_grad_norm,
             use_amp=use_amp,
+            ycb_geom=ycb_geom,
             max_batches=args.max_train_batches,
         )
         val_metrics = validate_epoch(
@@ -447,27 +521,29 @@ def main():
             val_loader,
             criterion,
             device,
-            ycb_clouds=ycb_clouds,
+            ycb_geom=ycb_geom,
             use_amp=use_amp,
             max_batches=args.max_val_batches,
         )
 
-        # Combined selection metric balancing hand mesh, hand joints, and object pose (in mm)
+        # Combined selection metric balancing hand mesh, hand joints, object ADD, and PD
         obj_err = val_metrics.get("ADD_mm", val_metrics["obj_trans_mm"])
-        val_score = val_metrics["MPVPE_mm"] + val_metrics["MPJPE_mm"] + obj_err
+        pd_err = val_metrics.get("PD_mm", 0.0)
+        val_score = val_metrics["MPVPE_mm"] + val_metrics["MPJPE_mm"] + obj_err + 10.0 * pd_err
 
         add_str = (
             f"ADD={val_metrics['ADD_mm']:.2f} mm"
             if "ADD_mm" in val_metrics
             else f"obj_t={val_metrics['obj_trans_mm']:.2f} mm"
         )
+        pd_str = f" | PD={pd_err:.2f} mm" if "PD_mm" in val_metrics else ""
         print(
             f"[Epoch {epoch}/{args.epochs}] "
             f"train_loss={train_logs['loss_total']:.4f} | "
             f"val MPVPE={val_metrics['MPVPE_mm']:.2f} mm | "
             f"MPJPE={val_metrics['MPJPE_mm']:.2f} mm | "
             f"PAJ={val_metrics['PAJ_mm']:.2f} mm | "
-            f"{add_str} | rot={val_metrics['obj_rot_deg']:.1f} deg"
+            f"{add_str}{pd_str} | rot={val_metrics['obj_rot_deg']:.1f} deg"
         )
 
         record = {"epoch": epoch, "val_score": val_score, "train": train_logs, "val": val_metrics}
@@ -490,7 +566,7 @@ def main():
                     "best_val_score": best_val_score,
                     "val_metrics": val_metrics,
                     "model_state_dict": weights_only,
-                    "args": vars(args),
+                    "args": saved_args,
                 },
                 best_path,
             )
@@ -506,7 +582,7 @@ def main():
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
                 "scaler_state_dict": scaler.state_dict(),
-                "args": vars(args),
+                "args": saved_args,
             },
             last_path,
         )

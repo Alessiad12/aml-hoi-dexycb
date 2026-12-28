@@ -242,8 +242,11 @@ class HOILoss(nn.Module):
         w_joints_rel: float = 100.0,
         w_joints_cam: float = 50.0,
         w_obj_t: float = 50.0,
-        w_obj_rot: float = 2.0,
+        w_obj_rot: float = 4.0,
         w_rel_t: float = 50.0,
+        w_add: float = 50.0,
+        w_pen: float = 150.0,
+        pen_margin: float = 0.003,
     ) -> None:
         super().__init__()
         self.w_verts_cam = float(w_verts_cam)
@@ -256,12 +259,74 @@ class HOILoss(nn.Module):
         self.w_obj_t = float(w_obj_t)
         self.w_obj_rot = float(w_obj_rot)
         self.w_rel_t = float(w_rel_t)
+        self.w_add = float(w_add)
+        self.w_pen = float(w_pen)
+        self.pen_margin = float(pen_margin)
+
+    def _geometric_obj_and_pen_losses(
+        self,
+        pred_vertices: torch.Tensor,
+        pred_obj_R: torch.Tensor,
+        pred_obj_t: torch.Tensor,
+        gt_obj_R: torch.Tensor,
+        gt_obj_t: torch.Tensor,
+        ycb_ids: torch.Tensor,
+        ycb_geom: dict[int, dict[str, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute differentiable 3D ADD MSE and hand-into-object penetration penalty."""
+        device = pred_vertices.device
+        add_acc = torch.zeros((), device=device, dtype=torch.float32)
+        pen_acc = torch.zeros((), device=device, dtype=torch.float32)
+        add_count = 0
+        pen_count = 0
+
+        ycb_ids = ycb_ids.to(device=device, dtype=torch.long)
+        for yid_val in ycb_ids.unique().tolist():
+            geom = ycb_geom.get(int(yid_val))
+            if geom is None:
+                continue
+            mask = ycb_ids == int(yid_val)
+            k = int(mask.sum().item())
+            p_R = pred_obj_R[mask]
+            p_t = pred_obj_t[mask]
+
+            if self.w_add > 0.0 and "add_points" in geom:
+                pts = geom["add_points"].to(device=device, dtype=torch.float32)
+                pts_b = pts.unsqueeze(0).expand(k, -1, -1)
+                pred_pts = torch.bmm(pts_b, p_R.transpose(1, 2)) + p_t[:, None, :]
+                gt_pts = torch.bmm(pts_b, gt_obj_R[mask].transpose(1, 2)) + gt_obj_t[mask][:, None, :]
+                add_acc = add_acc + (pred_pts - gt_pts).square().mean(dim=(1, 2)).sum()
+                add_count += k
+
+            if self.w_pen > 0.0 and "surf_points" in geom and "surf_normals" in geom:
+                surf_pts = geom["surf_points"].to(device=device, dtype=torch.float32)
+                surf_norms = geom["surf_normals"].to(device=device, dtype=torch.float32)
+                bmin = geom["bmin"].to(device=device, dtype=torch.float32)
+                bmax = geom["bmax"].to(device=device, dtype=torch.float32)
+
+                v_obj = torch.bmm(pred_vertices[mask] - p_t[:, None, :], p_R)  # [k, 778, 3]
+                in_aabb = ((v_obj >= bmin) & (v_obj <= bmax)).all(dim=-1)
+                with torch.no_grad():
+                    nn_idx = torch.cdist(v_obj, surf_pts).argmin(dim=-1)  # [k, 778]
+                q = surf_pts[nn_idx]
+                n = surf_norms[nn_idx]
+                sd = ((v_obj - q) * n).sum(dim=-1)  # negative inside object
+                pen = F.relu(self.pen_margin - sd) * in_aabb.float()
+                pen_max_sq = pen.max(dim=1).values.square().sum()
+                pen_mean_sq = pen.square().mean(dim=1).sum()
+                pen_acc = pen_acc + pen_max_sq + 5.0 * pen_mean_sq
+                pen_count += k
+
+        raw_add = add_acc / max(add_count, 1)
+        raw_pen = pen_acc / max(pen_count, 1)
+        return raw_add, raw_pen
 
     def forward(
         self,
         pred: dict[str, torch.Tensor],
         batch: dict,
         gt_vertices: torch.Tensor,
+        ycb_geom: dict[int, dict[str, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         # Compute all geometric MSE losses in float32 for numerical stability under AMP
         pred_mano_pose = pred["pred_mano_pose"].float()       # [B, 48]
@@ -321,7 +386,20 @@ class HOILoss(nn.Module):
         loss_rel_t = F.mse_loss(pred_obj_t - pred_hand_trans, gt_obj_t - gt_hand_trans)
         loss_rel = self.w_rel_t * loss_rel_t
 
-        total = loss_mesh + loss_joints + loss_obj + loss_rel
+        # 5. L_add & L_pen: Direct 3D object ADD MSE + differentiable penetration penalty
+        if ycb_geom and "ycb_id" in batch and (self.w_add > 0.0 or self.w_pen > 0.0):
+            raw_add, raw_pen = self._geometric_obj_and_pen_losses(
+                pred_vertices, pred_obj_R, pred_obj_t, gt_obj_R, gt_obj_t, batch["ycb_id"], ycb_geom
+            )
+            loss_add = self.w_add * raw_add
+            loss_pen = self.w_pen * raw_pen
+        else:
+            raw_add = torch.zeros((), device=pred_vertices.device)
+            raw_pen = torch.zeros((), device=pred_vertices.device)
+            loss_add = raw_add
+            loss_pen = raw_pen
+
+        total = loss_mesh + loss_joints + loss_obj + loss_rel + loss_add + loss_pen
 
         logs = {
             "loss_total": float(total.detach().item()),
@@ -329,6 +407,8 @@ class HOILoss(nn.Module):
             "loss_joints": float(loss_joints.detach().item()),
             "loss_obj": float(loss_obj.detach().item()),
             "loss_rel": float(loss_rel.detach().item()),
+            "loss_add": float(loss_add.detach().item()),
+            "loss_pen": float(loss_pen.detach().item()),
             "raw_verts_cam": float(loss_verts_cam.detach().item()),
             "raw_verts_rel": float(loss_verts_rel.detach().item()),
             "raw_hand_trans": float(loss_hand_trans.detach().item()),
@@ -339,5 +419,7 @@ class HOILoss(nn.Module):
             "raw_obj_q": float(loss_obj_q.detach().item()),
             "raw_obj_R": float(loss_obj_R.detach().item()),
             "raw_rel_t": float(loss_rel_t.detach().item()),
+            "raw_add": float(raw_add.detach().item()),
+            "raw_pen": float(raw_pen.detach().item()),
         }
         return total, logs

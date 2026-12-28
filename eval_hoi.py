@@ -360,6 +360,8 @@ def main():
     hidden_dim = args.hidden_dim if args.hidden_dim is not None else int(ckpt_args.get("hidden_dim", 512))
     obj_emb_dim = args.obj_emb_dim if args.obj_emb_dim is not None else int(ckpt_args.get("obj_emb_dim", 64))
     dropout = args.dropout if args.dropout is not None else float(ckpt_args.get("dropout", 0.1))
+    pool_grid = int(ckpt_args.get("pool_grid", 1))
+    use_camera_ray = bool(ckpt_args.get("use_camera_ray", False))
 
     model = HOIModel(
         args.checkpoint,
@@ -368,6 +370,8 @@ def main():
         hidden_dim=hidden_dim,
         obj_emb_dim=obj_emb_dim,
         dropout=dropout,
+        pool_grid=pool_grid,
+        use_camera_ray=use_camera_ray,
     ).to(device)
     load_hoi_weights(model, args.hoi_weights, device)
 

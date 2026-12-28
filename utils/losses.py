@@ -301,10 +301,11 @@ class HOILoss(nn.Module):
             if self.w_pen > 0.0 and "surf_points" in geom and "surf_normals" in geom:
                 surf_pts = geom["surf_points"].to(device=device, dtype=torch.float32)
                 surf_norms = geom["surf_normals"].to(device=device, dtype=torch.float32)
-                bmin = geom["bmin"].to(device=device, dtype=torch.float32)
-                bmax = geom["bmax"].to(device=device, dtype=torch.float32)
+                bmin = geom["bmin"].to(device=device, dtype=torch.float32) - self.pen_margin
+                bmax = geom["bmax"].to(device=device, dtype=torch.float32) + self.pen_margin
 
-                v_obj = torch.bmm(pred_vertices[mask] - p_t[:, None, :], p_R)  # [k, 778, 3]
+                # Detach object pose so penetration pushes hand vertices without degrading object ADD
+                v_obj = torch.bmm(pred_vertices[mask] - p_t.detach()[:, None, :], p_R.detach())  # [k, 778, 3]
                 in_aabb = ((v_obj >= bmin) & (v_obj <= bmax)).all(dim=-1)
                 with torch.no_grad():
                     nn_idx = torch.cdist(v_obj, surf_pts).argmin(dim=-1)  # [k, 778]

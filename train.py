@@ -309,6 +309,7 @@ def parse_args():
     parser.add_argument("--models_dir", type=str, default=None)
     parser.add_argument("--checkpoint", type=str, required=True, help="Pretrained HaMeR .ckpt")
     parser.add_argument("--save_dir", type=str, default="checkpoints/hoi_v2")
+    parser.add_argument("--init_weights", type=str, default=None, help="Warm-start model weights only (fresh optimizer)")
     parser.add_argument("--resume", type=str, default=None, help="Path to last_hoi.pth to resume")
 
     # Model hyperparameters
@@ -472,6 +473,10 @@ def main():
     history: list[dict] = []
     history_path = save_dir / "train_history.json"
 
+    if args.init_weights is not None and args.resume is None:
+        load_hoi_weights(model, args.init_weights, device)
+        print(f"Warm-started model weights from {args.init_weights}")
+
     if args.resume is not None:
         ckpt = load_hoi_weights(model, args.resume, device)
         if "optimizer_state_dict" in ckpt:
@@ -529,7 +534,7 @@ def main():
         # Combined selection metric balancing hand mesh, hand joints, object ADD, and PD
         obj_err = val_metrics.get("ADD_mm", val_metrics["obj_trans_mm"])
         pd_err = val_metrics.get("PD_mm", 0.0)
-        val_score = val_metrics["MPVPE_mm"] + val_metrics["MPJPE_mm"] + obj_err + 10.0 * pd_err
+        val_score = val_metrics["MPVPE_mm"] + val_metrics["MPJPE_mm"] + obj_err + 15.0 * pd_err
 
         add_str = (
             f"ADD={val_metrics['ADD_mm']:.2f} mm"

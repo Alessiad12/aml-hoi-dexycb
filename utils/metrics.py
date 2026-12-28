@@ -1,9 +1,11 @@
 """Batched DexYCB metrics. Coordinates are in meters and errors in millimeters.
 
-RR and PA functions return individual errors [B, N]. Absolute means and
-normalized AUCs return one value per hand [B]. To average across batches,
-accumulate the sum and element count of each output separately.
+RR and PA functions return individual errors [B, N]. Absolute means,
+normalized AUCs, ADD and penetration depth return one value per sample [B].
+To average across batches, accumulate the sum and element count separately.
 """
+
+import math
 
 import torch
 
@@ -189,3 +191,243 @@ def mpvpe_mm(
     """
     _check_points(pred_vertices_cam, target_vertices_cam, NUM_VERTICES)
     return point_errors_mm(pred_vertices_cam, target_vertices_cam).mean(dim=1)
+
+
+def _check_poses(obj_R: torch.Tensor, obj_t: torch.Tensor) -> None:
+    """Validate batched 6D object poses R [B, 3, 3] and t [B, 3]."""
+    if obj_R.ndim != 3 or obj_R.shape[1:] != (3, 3):
+        raise ValueError(f"Expected rotation matrices [B, 3, 3], got {obj_R.shape}.")
+    if obj_t.ndim != 2 or obj_t.shape[1] != 3:
+        raise ValueError(f"Expected translations [B, 3], got {obj_t.shape}.")
+    if obj_R.shape[0] != obj_t.shape[0]:
+        raise ValueError("Rotation and translation batch sizes must match.")
+    if not obj_R.is_floating_point() or not obj_t.is_floating_point():
+        raise TypeError("Object poses must be floating-point tensors.")
+
+
+def add_mm(
+    pred_obj_R: torch.Tensor,
+    pred_obj_t: torch.Tensor,
+    target_obj_R: torch.Tensor,
+    target_obj_t: torch.Tensor,
+    model_points: torch.Tensor,
+) -> torch.Tensor:
+    """Return Average Distance of Model Points (ADD) [B] in millimeters.
+
+    Poses have shapes R [B, 3, 3] and t [B, 3] in meters. model_points are
+    local-frame 3D object points in meters, shaped either [N, 3] (shared
+    across the batch) or [B, N, 3] (per sample).
+    """
+    _check_poses(pred_obj_R, pred_obj_t)
+    _check_poses(target_obj_R, target_obj_t)
+    if pred_obj_R.shape != target_obj_R.shape:
+        raise ValueError(
+            f"Pose batch sizes must match, got {pred_obj_R.shape[0]} and {target_obj_R.shape[0]}."
+        )
+    if not model_points.is_floating_point():
+        raise TypeError("model_points must be a floating-point tensor.")
+
+    batch_size = pred_obj_R.shape[0]
+    if model_points.ndim == 2 and model_points.shape[1] == 3:
+        pts = model_points.unsqueeze(0).expand(batch_size, -1, -1)
+    elif model_points.ndim == 3 and model_points.shape[0] == batch_size and model_points.shape[2] == 3:
+        pts = model_points
+    else:
+        raise ValueError(
+            f"Expected model_points [N, 3] or [{batch_size}, N, 3], got {model_points.shape}."
+        )
+    if pts.shape[1] == 0:
+        raise ValueError("Expected at least one object model point.")
+
+    dtype = torch.promote_types(pred_obj_R.dtype, target_obj_R.dtype)
+    dtype = torch.promote_types(dtype, pts.dtype)
+    if dtype in (torch.float16, torch.bfloat16):
+        dtype = torch.float32
+
+    pts = pts.to(device=pred_obj_R.device, dtype=dtype)
+    p_R = pred_obj_R.to(dtype)
+    p_t = pred_obj_t.to(dtype)
+    t_R = target_obj_R.to(device=pred_obj_R.device, dtype=dtype)
+    t_t = target_obj_t.to(device=pred_obj_R.device, dtype=dtype)
+
+    pred_pts = torch.bmm(pts, p_R.transpose(1, 2)) + p_t[:, None, :]
+    target_pts = torch.bmm(pts, t_R.transpose(1, 2)) + t_t[:, None, :]
+    return point_errors_mm(pred_pts, target_pts).mean(dim=1)
+
+
+def _winding_number(
+    points: torch.Tensor, triangles: torch.Tensor, chunk_size: int = 32
+) -> torch.Tensor:
+    """Compute exact generalized winding number [K] via solid angles."""
+    v0 = triangles[:, 0, :]  # [F, 3]
+    v1 = triangles[:, 1, :]
+    v2 = triangles[:, 2, :]
+    out = torch.empty(points.shape[0], device=points.device, dtype=points.dtype)
+
+    for start in range(0, points.shape[0], chunk_size):
+        p = points[start : start + chunk_size, None, :]  # [C, 1, 3]
+        a = v0[None, :, :] - p  # [C, F, 3]
+        b = v1[None, :, :] - p
+        c = v2[None, :, :] - p
+
+        la = torch.linalg.vector_norm(a, dim=-1)  # [C, F]
+        lb = torch.linalg.vector_norm(b, dim=-1)
+        lc = torch.linalg.vector_norm(c, dim=-1)
+
+        num = (a * torch.linalg.cross(b, c, dim=-1)).sum(dim=-1)
+        den = (
+            la * lb * lc
+            + (a * b).sum(dim=-1) * lc
+            + (b * c).sum(dim=-1) * la
+            + (c * a).sum(dim=-1) * lb
+        )
+        omega = 2.0 * torch.atan2(num, den)
+        out[start : start + chunk_size] = omega.sum(dim=-1) / (4.0 * math.pi)
+    return out
+
+
+def _point_to_triangles_dist(
+    points: torch.Tensor, triangles: torch.Tensor, chunk_size: int = 32
+) -> torch.Tensor:
+    """Return exact Euclidean distance [K] from each point to the nearest triangle."""
+    a = triangles[:, 0, :]  # [F, 3]
+    b = triangles[:, 1, :]
+    c = triangles[:, 2, :]
+    ab = b - a  # [F, 3]
+    ac = c - a
+    bc = c - b
+    eps = 1e-12
+    out = torch.empty(points.shape[0], device=points.device, dtype=points.dtype)
+
+    for start in range(0, points.shape[0], chunk_size):
+        p = points[start : start + chunk_size, None, :]  # [C, 1, 3]
+        ap = p - a[None, :, :]  # [C, F, 3]
+        d1 = (ab[None, :, :] * ap).sum(dim=-1)
+        d2 = (ac[None, :, :] * ap).sum(dim=-1)
+
+        bp = p - b[None, :, :]
+        d3 = (ab[None, :, :] * bp).sum(dim=-1)
+        d4 = (ac[None, :, :] * bp).sum(dim=-1)
+
+        cp = p - c[None, :, :]
+        d5 = (ab[None, :, :] * cp).sum(dim=-1)
+        d6 = (ac[None, :, :] * cp).sum(dim=-1)
+
+        vc = d1 * d4 - d3 * d2
+        vb = d5 * d2 - d1 * d6
+        va = d3 * d6 - d5 * d4
+
+        # Region 7: inside triangle face
+        denom = (va + vb + vc).clamp_min(eps)
+        v_face = vb / denom
+        w_face = vc / denom
+        closest = (
+            a[None, :, :]
+            + v_face[..., None] * ab[None, :, :]
+            + w_face[..., None] * ac[None, :, :]
+        )
+
+        # Region 6: edge bc
+        d43 = d4 - d3
+        d56 = d5 - d6
+        r6 = (va <= 0.0) & (d43 >= 0.0) & (d56 >= 0.0)
+        w_bc = d43 / (d43 + d56).clamp_min(eps)
+        q6 = b[None, :, :] + w_bc[..., None] * bc[None, :, :]
+        closest = torch.where(r6[..., None], q6, closest)
+
+        # Region 5: edge ac
+        r5 = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+        w_ac = d2 / (d2 - d6).clamp_min(eps)
+        q5 = a[None, :, :] + w_ac[..., None] * ac[None, :, :]
+        closest = torch.where(r5[..., None], q5, closest)
+
+        # Region 3: vertex c
+        r3 = (d6 >= 0.0) & (d5 <= d6)
+        closest = torch.where(r3[..., None], c[None, :, :], closest)
+
+        # Region 4: edge ab
+        r4 = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+        v_ab = d1 / (d1 - d3).clamp_min(eps)
+        q4 = a[None, :, :] + v_ab[..., None] * ab[None, :, :]
+        closest = torch.where(r4[..., None], q4, closest)
+
+        # Region 2: vertex b
+        r2 = (d3 >= 0.0) & (d4 <= d3)
+        closest = torch.where(r2[..., None], b[None, :, :], closest)
+
+        # Region 1: vertex a
+        r1 = (d1 <= 0.0) & (d2 <= 0.0)
+        closest = torch.where(r1[..., None], a[None, :, :], closest)
+
+        dists = torch.linalg.vector_norm(p - closest, dim=-1)  # [C, F]
+        out[start : start + chunk_size] = dists.min(dim=-1).values
+    return out
+
+
+def penetration_depth_mm(
+    pred_hand_vertices: torch.Tensor,
+    pred_obj_R: torch.Tensor,
+    pred_obj_t: torch.Tensor,
+    obj_vertices: torch.Tensor,
+    obj_faces: torch.Tensor,
+    *,
+    chunk_size: int = 32,
+) -> torch.Tensor:
+    """Return max hand-into-object penetration depth per frame [B] in millimeters.
+
+    pred_hand_vertices [B, N, 3] and object poses (pred_obj_R [B, 3, 3],
+    pred_obj_t [B, 3]) are in camera coordinates (meters). obj_vertices [V, 3]
+    (meters) and obj_faces [F, 3] (int) define the closed object triangle mesh
+    in its canonical local frame. Returns 0.0 when no hand vertex lies inside.
+    """
+    if pred_hand_vertices.ndim != 3 or pred_hand_vertices.shape[-1] != 3:
+        raise ValueError(
+            f"Expected hand vertices [B, N, 3], got {pred_hand_vertices.shape}."
+        )
+    if pred_hand_vertices.shape[1] == 0:
+        raise ValueError("Expected at least one hand vertex.")
+    _check_poses(pred_obj_R, pred_obj_t)
+    if pred_hand_vertices.shape[0] != pred_obj_R.shape[0]:
+        raise ValueError("Hand vertices and object pose batch sizes must match.")
+    if obj_vertices.ndim != 2 or obj_vertices.shape[1] != 3 or obj_vertices.shape[0] < 3:
+        raise ValueError(f"Expected obj_vertices [V, 3], got {obj_vertices.shape}.")
+    if obj_faces.ndim != 2 or obj_faces.shape[1] != 3 or obj_faces.shape[0] == 0:
+        raise ValueError(f"Expected obj_faces [F, 3], got {obj_faces.shape}.")
+    if obj_faces.is_floating_point():
+        raise TypeError("obj_faces must be an integer tensor.")
+
+    dtype = torch.promote_types(pred_hand_vertices.dtype, obj_vertices.dtype)
+    if dtype in (torch.float16, torch.bfloat16):
+        dtype = torch.float32
+    device = pred_hand_vertices.device
+
+    verts_cam = pred_hand_vertices.to(dtype)
+    obj_R = pred_obj_R.to(device=device, dtype=dtype)
+    obj_t = pred_obj_t.to(device=device, dtype=dtype)
+    mesh_v = obj_vertices.to(device=device, dtype=dtype)
+    mesh_f = obj_faces.to(device=device, dtype=torch.long)
+
+    # Transform hand vertices into the static object's local frame
+    verts_obj = torch.bmm(verts_cam - obj_t[:, None, :], obj_R)  # [B, N, 3]
+
+    bmin = mesh_v.min(dim=0).values  # [3]
+    bmax = mesh_v.max(dim=0).values  # [3]
+    triangles = mesh_v[mesh_f]       # [F, 3, 3]
+
+    batch_size = verts_obj.shape[0]
+    pd_mm = torch.zeros(batch_size, device=device, dtype=dtype)
+
+    for i in range(batch_size):
+        pts = verts_obj[i]  # [N, 3]
+        in_aabb = ((pts >= bmin) & (pts <= bmax)).all(dim=-1)
+        if not in_aabb.any():
+            continue
+        cand = pts[in_aabb]
+        winding = _winding_number(cand, triangles, chunk_size=chunk_size)
+        inside_mask = winding.abs() > 0.5
+        if not inside_mask.any():
+            continue
+        dists_m = _point_to_triangles_dist(cand[inside_mask], triangles, chunk_size=chunk_size)
+        pd_mm[i] = dists_m.max() * 1000.0
+
+    return pd_mm

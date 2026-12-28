@@ -1,8 +1,7 @@
 """Evaluate the Part 3 HOI pose estimation model on DexYCB val or test splits.
 
-Computes all 10 Table 2 metrics (MPVPE, RRV, PAV, AUCV, MPJPE, RRJ, PAJ, AUCJ,
-ADD, PD), compares them against the project Baseline thresholds, saves a JSON
-report, and prints a ready-to-paste LaTeX row for Table 2.
+Computes all 10 evaluation metrics (MPVPE, RRV, PAV, AUCV, MPJPE, RRJ, PAJ,
+AUCJ, ADD, PD) and saves the JSON report.
 """
 
 import argparse
@@ -17,22 +16,18 @@ from tqdm.auto import tqdm
 from utils import metrics
 from utils.config import YCB_CLASSES
 
-# Official Table 2 Baseline thresholds from project_1_HOI_AML2026.pdf
-# Format: metric_key -> (threshold, higher_is_better)
-BASELINE_TABLE2: dict[str, tuple[float, bool]] = {
-    "MPVPE_mm": (72.82, False),
-    "RRV_mm": (64.51, False),
-    "PAV_mm": (8.80, False),
-    "AUCV": (0.17, True),
-    "MPJPE_mm": (57.62, False),
-    "RRJ_mm": (21.20, False),
-    "PAJ_mm": (11.02, False),
-    "AUCJ": (0.11, True),
-    "ADD_mm": (96.90, False),
-    "PD_mm": (2.42, False),
-}
-
-TABLE2_KEYS = tuple(BASELINE_TABLE2.keys())
+METRIC_KEYS = (
+    "MPVPE_mm",
+    "RRV_mm",
+    "PAV_mm",
+    "AUCV",
+    "MPJPE_mm",
+    "RRJ_mm",
+    "PAJ_mm",
+    "AUCJ",
+    "ADD_mm",
+    "PD_mm",
+)
 
 
 def _read_obj_mesh(obj_path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -220,30 +215,6 @@ def batch_hoi_scores(
     return official, diagnostics
 
 
-def check_baseline(means: dict[str, float]) -> dict[str, dict]:
-    """Compare each official Table 2 metric against the project Baseline threshold."""
-    checks: dict[str, dict] = {}
-    for key, (threshold, higher_is_better) in BASELINE_TABLE2.items():
-        val = means[key]
-        passed = (val >= threshold) if higher_is_better else (val <= threshold)
-        checks[key] = {
-            "value": round(val, 4),
-            "baseline": threshold,
-            "better": passed,
-        }
-    return checks
-
-
-def format_latex_table2_row(means: dict[str, float], model_name: str = "Our model") -> str:
-    """Format the 10 official metrics into a Table 2 LaTeX row matching report/main.tex."""
-    return (
-        f"{model_name} & "
-        f"{means['MPVPE_mm']:.2f} & {means['RRV_mm']:.2f} & {means['PAV_mm']:.2f} & {means['AUCV']:.4f} & "
-        f"{means['MPJPE_mm']:.2f} & {means['RRJ_mm']:.2f} & {means['PAJ_mm']:.2f} & {means['AUCJ']:.4f} & "
-        f"{means['ADD_mm']:.2f} & {means['PD_mm']:.2f} \\\\"
-    )
-
-
 @torch.inference_mode()
 def evaluate_hoi(
     model: torch.nn.Module,
@@ -258,10 +229,9 @@ def evaluate_hoi(
     pd_chunk_size: int = 32,
     use_amp: bool = True,
     max_batches: int | None = None,
-    model_name: str = "Our model",
     output: str | Path | None = None,
 ) -> dict:
-    """Evaluate HOIModel across all batches and return the full metrics dictionary."""
+    """Evaluate HOIModel across all batches and return the metrics dictionary."""
     if not (0 <= auc_min_mm < auc_max_mm and auc_steps >= 2):
         raise ValueError("Invalid AUC threshold grid.")
     device = next(model.parameters()).device
@@ -300,11 +270,9 @@ def evaluate_hoi(
     if count == 0:
         raise ValueError(f"Evaluated 0 samples on {split!r} split.")
 
-    means = {key: totals[key] / count for key in TABLE2_KEYS}
+    means = {key: totals[key] / count for key in METRIC_KEYS}
     diag_means = {key: val / count for key, val in diag_totals.items()}
     diag_means["pd_nonzero_pct"] = diag_means.pop("pd_nonzero_rate") * 100.0
-    baseline_checks = check_baseline(means)
-    latex_row = format_latex_table2_row(means, model_name=model_name)
 
     result = {
         "subject": "20200709-subject-01",
@@ -314,16 +282,9 @@ def evaluate_hoi(
         "auc_thresholds_mm": {"min": auc_min_mm, "max": auc_max_mm, "count": auc_steps},
         "metrics": means,
         "diagnostics": diag_means,
-        "baseline_check": baseline_checks,
-        "beats_all_baseline": all(c["better"] for c in baseline_checks.values()),
-        "latex_table2_row": latex_row,
     }
     report = json.dumps(result, indent=2, allow_nan=False)
     print(report)
-    print("\nTable 2 LaTeX row:")
-    print(latex_row)
-    passed_count = sum(1 for c in baseline_checks.values() if c["better"])
-    print(f"Baseline check: {passed_count}/{len(baseline_checks)} metrics beat Table 2 Baseline.")
 
     if output is not None:
         path = Path(output)
@@ -354,7 +315,6 @@ def parse_args():
     parser.add_argument("--allow_center_filter", action="store_true")
     parser.add_argument("--no_amp", action="store_true")
     parser.add_argument("--max_batches", type=int, default=None)
-    parser.add_argument("--model_name", type=str, default="Our model")
     parser.add_argument("--output", type=str, default=None)
     return parser.parse_args()
 
@@ -429,7 +389,6 @@ def main():
         pd_chunk_size=args.pd_chunk_size,
         use_amp=not args.no_amp,
         max_batches=args.max_batches,
-        model_name=args.model_name,
         output=output,
     )
 

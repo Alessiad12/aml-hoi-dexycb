@@ -27,6 +27,30 @@ def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
     row2 = torch.stack((r20, r21, r22), dim=-1)
     return torch.stack((row0, row1, row2), dim=-2)
 
+def axis_angle_to_quat(aa: torch.Tensor) -> torch.Tensor:
+    #Convert axis-angle vectors [..., 3] to unit quaternions [..., 4] in (w, x, y, z) order.
+    aa = aa.float()
+    theta_sq = (aa * aa).sum(dim=-1, keepdim=True)
+    theta = torch.sqrt(theta_sq.clamp(min=1e-12))
+    half_theta = 0.5 * theta
+    sinc_half = torch.where(theta_sq < 1e-8, 0.5 - theta_sq / 48.0, torch.sin(half_theta) / theta)
+    q = torch.cat((torch.cos(half_theta), aa * sinc_half), dim=-1)
+    return F.normalize(q, p=2, dim=-1, eps=1e-8)
+
+def quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+    #Hamilton product of quaternions [..., 4] in (w, x, y, z) order.
+    w1, x1, y1, z1 = q1.unbind(dim=-1)
+    w2, x2, y2, z2 = q2.unbind(dim=-1)
+    return torch.stack(
+        (
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ),
+        dim=-1,
+    )
+
 class DifferentiableMANO(nn.Module):
     #Differentiable right/left MANO layer matching DexYCB PCA and 21-joint conventions.
     def __init__(self, mano_dir: str | Path) -> None:
@@ -150,6 +174,7 @@ class HOIModel(nn.Module):
         dropout: float = 0.3,
         pool_grid: int = 2,
         use_camera_ray: bool = True,
+        use_hand_frame_obj: bool = True,
         backbone: nn.Module | None = None,
     ) -> None:
         super().__init__()
@@ -166,6 +191,7 @@ class HOIModel(nn.Module):
         self.mano.eval()
         self.pool_grid = int(pool_grid)
         self.use_camera_ray = bool(use_camera_ray)
+        self.use_hand_frame_obj = bool(use_hand_frame_obj)
         feat_dim = int(getattr(self.backbone, "embed_dim", 1280))
         pooled_dim = feat_dim * self.pool_grid * self.pool_grid
         geom_dim = 8  # [cx/W, cy/H, box_size/W, fx/W, fy/H, ppx/W, ppy/H, is_left]
@@ -317,12 +343,23 @@ class HOIModel(nn.Module):
         # 5. Head 3: Active object 6D pose conditioned on object category embedding
         obj_emb = self.obj_embedding(obj_class.to(device=latent.device, dtype=torch.long))
         obj_raw = self.obj_pose_head(torch.cat([latent, obj_emb], dim=1))  # [B, 7]
-        if self.use_camera_ray:
+        q_raw = F.normalize(obj_raw[:, 3:7].float(), p=2, dim=-1, eps=1e-8)
+        if self.use_hand_frame_obj:
+            # Predict object translation & rotation in the hand wrist's local frame (viewpoint-invariant)
+            q_hand = axis_angle_to_quat(pred_mano_pose[:, :3]).detach()
+            R_hand = quat_to_rotmat(q_hand)
+            delta_cam = torch.bmm(R_hand, obj_raw[:, :3].float().unsqueeze(-1)).squeeze(-1)
+            pred_obj_t = pred_hand_trans.detach() + delta_cam
+            pred_obj_q = F.normalize(quat_mul(q_hand, q_raw), p=2, dim=-1, eps=1e-8)
+            pred_obj_R = quat_to_rotmat(pred_obj_q)
+        elif self.use_camera_ray:
             pred_obj_t = pred_hand_trans + obj_raw[:, :3].float()
+            pred_obj_q = q_raw
+            pred_obj_R = quat_to_rotmat(pred_obj_q)
         else:
             pred_obj_t = obj_raw[:, :3]
-        pred_obj_q = F.normalize(obj_raw[:, 3:7], p=2, dim=-1, eps=1e-8)
-        pred_obj_R = quat_to_rotmat(pred_obj_q)
+            pred_obj_q = q_raw
+            pred_obj_R = quat_to_rotmat(pred_obj_q)
         return {
             "latent": latent,
             "pred_mano_pose": pred_mano_pose,

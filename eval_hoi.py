@@ -362,6 +362,7 @@ def main():
     dropout = args.dropout if args.dropout is not None else float(ckpt_args.get("dropout", 0.1))
     pool_grid = int(ckpt_args.get("pool_grid", 1))
     use_camera_ray = bool(ckpt_args.get("use_camera_ray", False))
+    use_hand_frame_obj = bool(ckpt_args.get("use_hand_frame_obj", False))
 
     model = HOIModel(
         args.checkpoint,
@@ -372,6 +373,7 @@ def main():
         dropout=dropout,
         pool_grid=pool_grid,
         use_camera_ray=use_camera_ray,
+        use_hand_frame_obj=use_hand_frame_obj,
     ).to(device)
     load_hoi_weights(model, args.hoi_weights, device)
 

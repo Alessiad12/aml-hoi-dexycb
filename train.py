@@ -319,6 +319,7 @@ def parse_args():
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--pool_grid", type=int, default=2)
     parser.add_argument("--no_camera_ray", action="store_true")
+    parser.add_argument("--no_hand_frame_obj", action="store_true")
 
     # Optimization hyperparameters
     parser.add_argument("--epochs", type=int, default=15)
@@ -417,6 +418,7 @@ def main():
     print(f"Loaded YCB geometry (ADD + PD) for {len(ycb_geom)}/{len(YCB_CLASSES)} objects")
 
     use_camera_ray = not args.no_camera_ray
+    use_hand_frame_obj = not args.no_hand_frame_obj
     model = HOIModel(
         checkpoint_path=args.checkpoint,
         mano_dir=args.mano_dir,
@@ -426,6 +428,7 @@ def main():
         dropout=args.dropout,
         pool_grid=args.pool_grid,
         use_camera_ray=use_camera_ray,
+        use_hand_frame_obj=use_hand_frame_obj,
     ).to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -467,6 +470,7 @@ def main():
 
     saved_args = dict(vars(args))
     saved_args["use_camera_ray"] = use_camera_ray
+    saved_args["use_hand_frame_obj"] = use_hand_frame_obj
 
     start_epoch = 1
     best_val_score = float("inf")

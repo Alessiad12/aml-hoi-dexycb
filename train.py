@@ -104,10 +104,14 @@ def load_hoi_weights(
     model: torch.nn.Module,
     weights_path: str | Path,
     device: torch.device,
+    *,
+    skip_prefixes: tuple[str, ...] = (),
 ) -> dict:
     """Load saved HOI trainable weights onto HOIModel (strict=False for frozen backbone/MANO)."""
     ckpt = torch.load(weights_path, map_location=device, weights_only=False)
     state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+    if skip_prefixes:
+        state = {k: v for k, v in state.items() if not k.startswith(skip_prefixes)}
     incompatible = model.load_state_dict(state, strict=False)
     if incompatible.unexpected_keys:
         raise RuntimeError(f"Unexpected keys in {weights_path}: {incompatible.unexpected_keys[:5]}")
@@ -310,6 +314,7 @@ def parse_args():
     parser.add_argument("--checkpoint", type=str, required=True, help="Pretrained HaMeR .ckpt")
     parser.add_argument("--save_dir", type=str, default="checkpoints/hoi_v2")
     parser.add_argument("--init_weights", type=str, default=None, help="Warm-start model weights only (fresh optimizer)")
+    parser.add_argument("--reset_obj_head", action="store_true", help="Skip loading obj_pose_head/obj_embedding on --init_weights")
     parser.add_argument("--resume", type=str, default=None, help="Path to last_hoi.pth to resume")
 
     # Model hyperparameters
@@ -347,6 +352,7 @@ def parse_args():
     parser.add_argument("--w_add", type=float, default=50.0)
     parser.add_argument("--w_pen", type=float, default=150.0)
     parser.add_argument("--pen_margin", type=float, default=0.003)
+    parser.add_argument("--pen_warmup_epochs", type=int, default=0, help="Keep w_pen=0 for the first N epochs")
 
     # Logging & debugging
     parser.add_argument("--wandb_project", type=str, default="aml-hoi-dexycb")
@@ -478,8 +484,10 @@ def main():
     history_path = save_dir / "train_history.json"
 
     if args.init_weights is not None and args.resume is None:
-        load_hoi_weights(model, args.init_weights, device)
-        print(f"Warm-started model weights from {args.init_weights}")
+        skip = ("obj_pose_head.", "obj_embedding.") if args.reset_obj_head else ()
+        load_hoi_weights(model, args.init_weights, device, skip_prefixes=skip)
+        note = " (fresh obj head)" if args.reset_obj_head else ""
+        print(f"Warm-started model weights from {args.init_weights}{note}")
 
     if args.resume is not None:
         ckpt = load_hoi_weights(model, args.resume, device)
@@ -510,6 +518,13 @@ def main():
         )
 
     for epoch in range(start_epoch, args.epochs + 1):
+        if args.pen_warmup_epochs > 0:
+            if epoch <= args.pen_warmup_epochs:
+                criterion.w_pen = 0.0
+            else:
+                if epoch == args.pen_warmup_epochs + 1:
+                    best_val_score = float("inf")
+                criterion.w_pen = float(args.w_pen)
         train_logs = train_one_epoch(
             model,
             train_loader,
